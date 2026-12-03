@@ -1,0 +1,335 @@
+// The simulation: one survey ship, seven sites, an asteroid belt, fuel caches and a
+// home station, on a 3400 x 2200 star map. The world is pure logic — it takes a plain
+// input object each fixed step and returns an event bitmask, so the screenshot
+// autopilot can drive the same rules the player plays.
+
+import {
+  ASTEROIDS, CACHES, FUEL, HARVEST, HULL, SCAN, SCORE, SHIP, SITES, STATION, WORLD,
+} from './config.js';
+import { makeRandom, range, rangeInt } from './random.js';
+
+export const EVENT_NONE = 0;
+export const EVENT_DISCOVER = 1;
+export const EVENT_HARVEST = 2;
+export const EVENT_DAMAGE = 4;
+export const EVENT_CACHE = 8;
+export const EVENT_COMPLETE = 16;
+export const EVENT_OVER = 32;
+export const EVENT_REFUEL = 64;
+export const EVENT_SCAN_TICK = 128;
+
+/** Format mission clock seconds as T+MM:SS. */
+export function formatClock(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const mm = String(Math.floor(total / 60)).padStart(2, '0');
+  const ss = String(total % 60).padStart(2, '0');
+  return `T+${mm}:${ss}`;
+}
+
+function dist(ax, ay, bx, by) {
+  return Math.hypot(ax - bx, ay - by);
+}
+
+/** Turn `angle` toward `target` by at most `maxStep` radians, taking the short way round. */
+export function turnToward(angle, target, maxStep) {
+  let diff = target - angle;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  if (Math.abs(diff) <= maxStep) return target;
+  return angle + Math.sign(diff) * maxStep;
+}
+
+export function createWorld(seed) {
+  let rand = makeRandom(seed);
+  let state = null;
+
+  function buildState() {
+    rand = makeRandom(seed);
+    const sites = SITES.map((def) => {
+      // Seeded surface detail, drawn by the renderer: craters and bands per site.
+      const spots = [];
+      const count = def.feature === 'craters' ? 14 : 8;
+      for (let i = 0; i < count; i += 1) {
+        spots.push({
+          angle: rand() * Math.PI * 2,
+          dist: range(rand, 0.15, 0.85),
+          r: range(rand, 0.06, 0.2),
+          shade: rand(),
+        });
+      }
+      return { ...def, scanned: false, remaining: def.amount, scanProgress: 0, spots };
+    });
+    const asteroids = [];
+    for (let i = 0; i < ASTEROIDS.count; i += 1) {
+      // A diagonal belt the survey route crosses, plus a few strays.
+      const t = rand();
+      const along = t * 3000 + 200;
+      const across = (rand() - 0.5) * 420;
+      asteroids.push({
+        x: along + across * 0.4,
+        y: 500 + along * 0.42 + across,
+        vx: range(rand, -ASTEROIDS.maxDrift, ASTEROIDS.maxDrift),
+        vy: range(rand, -ASTEROIDS.maxDrift, ASTEROIDS.maxDrift),
+        r: range(rand, ASTEROIDS.minRadius, ASTEROIDS.maxRadius),
+        rot: rand() * Math.PI * 2,
+        spin: range(rand, -0.4, 0.4),
+        seed: rangeInt(rand, 1, 99999),
+      });
+    }
+    const caches = [];
+    for (let i = 0; i < CACHES.count; i += 1) {
+      caches.push({
+        x: [900, 2450, 2100][i],
+        y: [1050, 900, 1750][i],
+        taken: false,
+        bob: rand() * Math.PI * 2,
+      });
+    }
+    return {
+      ship: {
+        x: STATION.x, y: STATION.y - 130, vx: 0, vy: 0, angle: -Math.PI / 2,
+        fuel: FUEL.max, hull: HULL.max, invuln: 0, thrusting: false,
+      },
+      sites,
+      asteroids,
+      caches,
+      cargo: { ore: 0, ice: 0, crystal: 0 },
+      score: 0,
+      time: 0,
+      scannedCount: 0,
+      complete: false,
+      timeBonus: 0,
+      over: false,
+      overReason: null,
+      emptyTimer: 0,
+      refuelling: false,
+      scanningSite: null,
+      harvestingSite: null,
+      lastHitAt: -10,
+      log: [{ text: 'Lantern Station: survey window open. Chart all 7 sites.', at: 0 }],
+    };
+  }
+
+  function addLog(text) {
+    state.log.push({ text, at: state.time });
+    if (state.log.length > 8) state.log.shift();
+  }
+
+  function nearestSite(predicate) {
+    let best = null;
+    let bestD = Infinity;
+    for (const site of state.sites) {
+      if (!predicate(site)) continue;
+      const d = dist(state.ship.x, state.ship.y, site.x, site.y) - site.radius;
+      if (d < bestD) {
+        bestD = d;
+        best = site;
+      }
+    }
+    return best === null ? null : { site: best, edge: bestD };
+  }
+
+  function step(dt, input, attract) {
+    let events = EVENT_NONE;
+    const ship = state.ship;
+    if (attract) {
+      // Title-screen drift: the ship circles home base while the map breathes.
+      const dx = ship.x - STATION.x;
+      const dy = ship.y - STATION.y;
+      const orbit = Math.atan2(dy, dx) + Math.PI / 2;
+      ship.angle = turnToward(ship.angle, orbit, SHIP.turn * dt);
+      ship.vx = Math.cos(ship.angle) * 46;
+      ship.vy = Math.sin(ship.angle) * 46;
+      ship.x += ship.vx * dt;
+      ship.y += ship.vy * dt;
+      for (const rock of state.asteroids) {
+        rock.x += rock.vx * dt;
+        rock.y += rock.vy * dt;
+        rock.rot += rock.spin * dt;
+      }
+      return events;
+    }
+
+    state.time += dt;
+    if (ship.invuln > 0) ship.invuln -= dt;
+
+    // --- steering and thrust ---
+    let thrusting = false;
+    if (input.mouse && input.mouse.down && input.mouseWorld) {
+      const want = Math.atan2(input.mouseWorld.y - ship.y, input.mouseWorld.x - ship.x);
+      ship.angle = turnToward(ship.angle, want, SHIP.turn * dt);
+      thrusting = true;
+    } else if (input.turn) {
+      ship.angle += input.turn * SHIP.turn * dt;
+    }
+    if (input.thrust && ship.fuel > 0) {
+      ship.vx += Math.cos(ship.angle) * SHIP.accel * dt;
+      ship.vy += Math.sin(ship.angle) * SHIP.accel * dt;
+      ship.fuel = Math.max(0, ship.fuel - SHIP.fuelBurn * dt);
+      thrusting = true;
+    }
+    if (input.brake) {
+      const speed = Math.hypot(ship.vx, ship.vy);
+      if (speed > 0) {
+        const drop = Math.min(speed, SHIP.brake * dt);
+        ship.vx -= (ship.vx / speed) * drop;
+        ship.vy -= (ship.vy / speed) * drop;
+        ship.fuel = Math.max(0, ship.fuel - SHIP.brakeBurn * dt);
+      }
+    }
+    const dragFactor = Math.max(0, 1 - SHIP.drag * dt);
+    ship.vx *= dragFactor;
+    ship.vy *= dragFactor;
+    const speed = Math.hypot(ship.vx, ship.vy);
+    if (speed > SHIP.maxSpeed) {
+      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
+      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
+    }
+    ship.x += ship.vx * dt;
+    ship.y += ship.vy * dt;
+    if (ship.x < SHIP.radius) { ship.x = SHIP.radius; ship.vx = Math.abs(ship.vx) * 0.4; }
+    if (ship.x > WORLD.width - SHIP.radius) { ship.x = WORLD.width - SHIP.radius; ship.vx = -Math.abs(ship.vx) * 0.4; }
+    if (ship.y < SHIP.radius) { ship.y = SHIP.radius; ship.vy = Math.abs(ship.vy) * 0.4; }
+    if (ship.y > WORLD.height - SHIP.radius) { ship.y = WORLD.height - SHIP.radius; ship.vy = -Math.abs(ship.vy) * 0.4; }
+    ship.thrusting = thrusting;
+
+    // --- refuel at home base ---
+    const stationD = dist(ship.x, ship.y, STATION.x, STATION.y);
+    state.refuelling = stationD < STATION.refuelRange && ship.fuel < FUEL.max;
+    if (state.refuelling) {
+      ship.fuel = Math.min(FUEL.max, ship.fuel + FUEL.stationRate * dt);
+      events |= EVENT_REFUEL;
+    }
+
+    // --- out of fuel: drifting on empty is a countdown to stranded ---
+    if (ship.fuel <= 0) {
+      state.emptyTimer += dt;
+      if (state.emptyTimer > 4 && !state.over) {
+        state.over = true;
+        state.overReason = 'fuel';
+        events |= EVENT_OVER;
+        return events;
+      }
+    } else {
+      state.emptyTimer = 0;
+    }
+
+    // --- scan: hold the beam on an uncharted site in range ---
+    const unscanned = nearestSite((site) => !site.scanned);
+    state.scanningSite = null;
+    if (unscanned && unscanned.edge < SCAN.range) {
+      if (input.scan) {
+        const site = unscanned.site;
+        site.scanProgress += dt / SCAN.seconds;
+        state.scanningSite = site;
+        events |= EVENT_SCAN_TICK;
+        if (site.scanProgress >= 1) {
+          site.scanned = true;
+          site.scanProgress = 0;
+          state.scannedCount += 1;
+          state.score += SCORE.scan;
+          addLog(`SCAN: ${site.name} — ${site.blurb}.`);
+          events |= EVENT_DISCOVER;
+          if (state.scannedCount === SITES.length && !state.complete) {
+            state.complete = true;
+            state.timeBonus = Math.max(0, Math.round((SCORE.timeParSeconds - state.time) * SCORE.timePerSecond));
+            state.score += state.timeBonus;
+            addLog(`SURVEY COMPLETE — all 7 sites charted. Time bonus +${state.timeBonus}.`);
+            events |= EVENT_COMPLETE;
+          }
+        }
+      } else {
+        unscanned.site.scanProgress = Math.max(0, unscanned.site.scanProgress - dt);
+      }
+    }
+
+    // --- harvest: hold the beam on a charted site that still holds resource ---
+    const harvestable = nearestSite((site) => site.scanned && site.remaining > 0);
+    state.harvestingSite = null;
+    if (harvestable && harvestable.edge < HARVEST.range && input.harvest) {
+      const site = harvestable.site;
+      const pulled = Math.min(HARVEST.rate * dt, site.remaining);
+      site.remaining -= pulled;
+      state.cargo[site.kind] += pulled;
+      state.score += SCORE.perUnit * pulled;
+      state.harvestingSite = site;
+      events |= EVENT_HARVEST;
+      if (site.remaining <= 0) addLog(`${site.name} depleted — ${site.resource} exhausted.`);
+    }
+
+    // --- fuel caches drifting in the dark ---
+    for (const cache of state.caches) {
+      if (cache.taken) continue;
+      cache.bob += dt;
+      if (dist(ship.x, ship.y, cache.x, cache.y) < 46) {
+        cache.taken = true;
+        ship.fuel = Math.min(FUEL.max, ship.fuel + FUEL.cacheBonus);
+        state.score += SCORE.cache;
+        addLog(`Recovered a fuel cache (+${FUEL.cacheBonus} FUEL).`);
+        events |= EVENT_CACHE;
+      }
+    }
+
+    // --- asteroids drift, and hurt when they hit ---
+    for (const rock of state.asteroids) {
+      rock.x += rock.vx * dt;
+      rock.y += rock.vy * dt;
+      rock.rot += rock.spin * dt;
+      if (rock.x < -60) rock.x = WORLD.width + 60;
+      if (rock.x > WORLD.width + 60) rock.x = -60;
+      if (rock.y < -60) rock.y = WORLD.height + 60;
+      if (rock.y > WORLD.height + 60) rock.y = -60;
+      if (ship.invuln <= 0) {
+        const d = dist(ship.x, ship.y, rock.x, rock.y);
+        if (d < rock.r + SHIP.radius) {
+          ship.hull -= HULL.asteroidHit;
+          ship.invuln = SHIP.invulnerable;
+          state.lastHitAt = state.time;
+          const push = Math.max(1, d);
+          ship.vx += ((ship.x - rock.x) / push) * 190;
+          ship.vy += ((ship.y - rock.y) / push) * 190;
+          addLog(`Hull strike — asteroid impact, -${HULL.asteroidHit} HULL.`);
+          events |= EVENT_DAMAGE;
+          if (ship.hull <= 0 && !state.over) {
+            ship.hull = 0;
+            state.over = true;
+            state.overReason = 'hull';
+            events |= EVENT_OVER;
+            return events;
+          }
+        }
+      }
+    }
+
+    return events;
+  }
+
+  function reset() {
+    state = buildState();
+  }
+
+  reset();
+
+  return {
+    get state() {
+      return state;
+    },
+    step,
+    reset,
+    /** Teleport the ship (tests and staging only): keeps velocity at zero. */
+    warp(x, y) {
+      state.ship.x = x;
+      state.ship.y = y;
+      state.ship.vx = 0;
+      state.ship.vy = 0;
+    },
+    /** End the run through the real game-over path (tests only). */
+    forceEnd(reason) {
+      if (state.over) return;
+      state.over = true;
+      state.overReason = reason;
+      if (reason === 'hull') state.ship.hull = 0;
+      if (reason === 'fuel') state.ship.fuel = 0;
+    },
+  };
+}
