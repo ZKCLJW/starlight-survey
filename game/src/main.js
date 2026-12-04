@@ -1,7 +1,13 @@
 // Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
 // steps (several in a slow frame, none in a fast one), and the renderer paints what is
-// there. The game moves between five screens: title, play, paused, survey complete
-// and game over. World events drive the sound and the announcements.
+// there.
+//
+// The screens are a small state machine, not an if-chain: each screen declares what
+// confirm / pause / restart do (ACTIONS), what happens on entry (ENTER), and go()
+// is the only place the screen changes — it runs the exit side effect (cut the engine
+// hum when leaving play) and the entry side effect. World events likewise route
+// through a dispatch table (EVENT_HANDLERS) instead of a chain of ifs, so adding a
+// sound or an announcement is one table row.
 //
 // ?seed=N fixes the star map. ?shot=start|play|scan|end (with &seed=N) stages that
 // scene instead of running the loop, paints it twice and sets window.__shotReady for
@@ -98,36 +104,71 @@ function runGame() {
     status.textContent = message;
   }
 
+  // --- screen transitions: go() is the only way the screen changes. ---
+  function bankBest() {
+    if (world.state.score > best) {
+      best = Math.floor(world.state.score);
+      saveBest(best);
+    }
+  }
+
+  /** What entering each screen does: sound, and the announcement for it. */
+  const ENTER = {
+    [SCREEN_PLAY]: (prev) => {
+      if (prev === SCREEN_TITLE || prev === SCREEN_OVER) announce('Playing. Chart all 7 worlds. Watch your fuel.');
+      else if (prev === SCREEN_COMPLETE) announce('Keep exploring the Reach.');
+      else announce('Playing.');
+    },
+    [SCREEN_PAUSED]: () => announce('Paused.'),
+    [SCREEN_COMPLETE]: () => {
+      audio.complete();
+      announce(`Survey complete. Score ${Math.floor(world.state.score)}. Best ${best}.`);
+    },
+    [SCREEN_OVER]: () => {
+      audio.gameOver();
+      const reason = world.state.overReason === 'hull' ? 'Ship lost.' : 'Stranded out of fuel.';
+      announce(`Game over. ${reason} Score ${Math.floor(world.state.score)}. Best ${best}.`);
+    },
+  };
+
+  function go(next) {
+    if (next === screen) return;
+    const prev = screen;
+    screen = next;
+    if (prev === SCREEN_PLAY) audio.thrust(0);
+    const enter = ENTER[next];
+    if (enter) enter(prev);
+  }
+
   function startGame() {
     world.reset();
     accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Chart all 7 worlds. Watch your fuel.');
+    // A fresh run gets fresh tick throttles, so the first beam hum is not swallowed.
+    lastScanTick = 0;
+    lastHarvestTick = 0;
+    lastRefuelTick = 0;
+    go(SCREEN_PLAY);
   }
 
   function endGame() {
     if (screen === SCREEN_OVER) return;
-    screen = SCREEN_OVER;
-    audio.thrust(0);
-    audio.gameOver();
-    if (world.state.score > best) {
-      best = Math.floor(world.state.score);
-      saveBest(best);
-    }
-    const reason = world.state.overReason === 'hull' ? 'Ship lost.' : 'Stranded out of fuel.';
-    announce(`Game over. ${reason} Score ${Math.floor(world.state.score)}. Best ${best}.`);
+    bankBest();
+    go(SCREEN_OVER);
   }
 
   function completeGame() {
-    screen = SCREEN_COMPLETE;
-    audio.thrust(0);
-    audio.complete();
-    if (world.state.score > best) {
-      best = Math.floor(world.state.score);
-      saveBest(best);
-    }
-    announce(`Survey complete. Score ${Math.floor(world.state.score)}. Best ${best}.`);
+    bankBest();
+    go(SCREEN_COMPLETE);
   }
+
+  /** What confirm / pause / restart do on each screen. A missing row means "ignore". */
+  const ACTIONS = {
+    [SCREEN_TITLE]: { confirm: startGame },
+    [SCREEN_PLAY]: { pause: () => go(SCREEN_PAUSED) },
+    [SCREEN_PAUSED]: { confirm: () => go(SCREEN_PLAY), pause: () => go(SCREEN_PLAY) },
+    [SCREEN_COMPLETE]: { confirm: () => go(SCREEN_PLAY), restart: startGame },
+    [SCREEN_OVER]: { confirm: startGame, restart: startGame },
+  };
 
   function handleActions() {
     const actions = input.takeActions();
@@ -135,71 +176,63 @@ function runGame() {
       const muted = audio.toggleMute();
       announce(muted ? 'Sound off.' : 'Sound on.');
     }
+    const table = ACTIONS[screen] ?? {};
     if (restartKey) {
       restartKey = false;
-      if (screen === SCREEN_COMPLETE || screen === SCREEN_OVER) startGame();
+      if (table.restart) table.restart();
       return;
     }
-    if (actions & ACTION_CONFIRM) {
-      if (screen === SCREEN_TITLE || screen === SCREEN_OVER) startGame();
-      else if (screen === SCREEN_COMPLETE) {
-        screen = SCREEN_PLAY;
-        announce('Keep exploring the Reach.');
-      } else if (screen === SCREEN_PAUSED) {
-        screen = SCREEN_PLAY;
-        announce('Playing.');
-      }
+    if ((actions & ACTION_CONFIRM) && table.confirm) {
+      table.confirm();
       return;
     }
-    if (actions & ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) {
-        screen = SCREEN_PAUSED;
-        audio.thrust(0);
-        announce('Paused.');
-      } else if (screen === SCREEN_PAUSED) {
-        screen = SCREEN_PLAY;
-        announce('Playing.');
-      }
-    }
+    if ((actions & ACTION_PAUSE) && table.pause) table.pause();
   }
 
-  function playEvents(events) {
-    const state = world.state;
-    const now = state.time;
-    if (events & EVENT_DISCOVER) {
+  // --- world events: one table row per event bit. ---
+  /** Tick sounds are throttled in game time so a held beam hums instead of buzzing. */
+  function throttled(lastAt, minGap, fn) {
+    const now = world.state.time;
+    if (now - lastAt < minGap) return lastAt;
+    fn();
+    return now;
+  }
+
+  const EVENT_HANDLERS = [
+    [EVENT_DISCOVER, (state) => {
       audio.discover();
       announce(state.log[state.log.length - 1].text);
-    }
-    if (events & EVENT_COMPLETE) completeGame();
-    if (events & EVENT_DAMAGE) {
+    }],
+    [EVENT_COMPLETE, () => completeGame()],
+    [EVENT_DAMAGE, (state) => {
       audio.damage();
       renderer.spawnSparks(state.ship.x, state.ship.y, '#ffb02e', 18);
       announce(`Hull strike. Hull ${Math.floor(state.ship.hull)}.`);
-    }
-    if (events & EVENT_CACHE) {
+    }],
+    [EVENT_CACHE, () => {
       audio.cache();
       announce('Fuel cache recovered.');
+    }],
+  ];
+
+  function playEvents(events) {
+    const state = world.state;
+    for (const [bit, handler] of EVENT_HANDLERS) {
+      if (events & bit) handler(state);
     }
-    if ((events & EVENT_SCAN_TICK) && now - lastScanTick > 0.15) {
-      lastScanTick = now;
-      audio.scanTick();
+    if (events & EVENT_SCAN_TICK) {
+      lastScanTick = throttled(lastScanTick, 0.15, () => audio.scanTick());
     }
-    if ((events & EVENT_HARVEST) && now - lastHarvestTick > 0.12) {
-      lastHarvestTick = now;
-      audio.harvestTick();
+    if (events & EVENT_HARVEST) {
+      lastHarvestTick = throttled(lastHarvestTick, 0.12, () => audio.harvestTick());
     }
-    if ((events & EVENT_REFUEL) && now - lastRefuelTick > 0.4) {
-      lastRefuelTick = now;
-      audio.refuel();
+    if (events & EVENT_REFUEL) {
+      lastRefuelTick = throttled(lastRefuelTick, 0.4, () => audio.refuel());
     }
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, null, true);
-      return;
-    }
-    if (screen !== SCREEN_PLAY) return;
+  /** One fixed step of the running game: read input, advance the world, play its events. */
+  function stepPlay() {
     const frameInput = input.read();
     frameInput.mouseWorld = renderer.worldFromScreen(frameInput.mouse.x, frameInput.mouse.y);
     const events = world.step(STEP, frameInput, false);
@@ -208,14 +241,21 @@ function runGame() {
     if (events & EVENT_OVER || world.state.over) endGame();
   }
 
+  /** Which screens advance the simulation on a fixed step, and how. */
+  const STEPPERS = {
+    [SCREEN_TITLE]: () => world.step(STEP, null, true),
+    [SCREEN_PLAY]: stepPlay,
+  };
+
   function frame(now) {
     requestAnimationFrame(frame);
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+    const stepper = STEPPERS[screen];
+    if (stepper) {
+      while (accumulator >= STEP && STEPPERS[screen] === stepper) {
+        stepper();
         accumulator -= STEP;
       }
     } else {
@@ -226,11 +266,7 @@ function runGame() {
 
   // Leaving the tab pauses a running game rather than letting the ship drift unseen.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      audio.thrust(0);
-      announce('Paused.');
-    }
+    if (document.hidden && screen === SCREEN_PLAY) go(SCREEN_PAUSED);
   });
 
   // First gesture unlocks the audio context.

@@ -23,21 +23,29 @@ export const SHIP = {
   turn: 3.4,
   /** Gentle drag so a coasting ship settles instead of drifting forever. */
   drag: 0.12,
-  /** Fuel burned per second at full thrust. */
-  fuelBurn: 1.35,
+  /** Fuel burned per second at full thrust. Balance: the opening leg to Tideglass
+   * left too little margin at 1.35 — thrust is the main verb, it should feel
+   * rationed by distance, not by the first hop. */
+  fuelBurn: 1.15,
   /** Fuel burned per second while retro-braking. */
-  brakeBurn: 0.7,
+  brakeBurn: 0.6,
   /** Seconds of mercy after an asteroid hit before the next one can hurt. */
   invulnerable: 1.2,
 };
 
 export const FUEL = { max: 100, stationRate: 30, cacheBonus: 40, lowWarn: 30 };
-export const HULL = { max: 100, asteroidHit: 14 };
+/** Balance: one stray rock cost a seventh of the hull at 14 — 12 keeps the belt
+ * dangerous without a single graze deciding the run. */
+export const HULL = { max: 100, asteroidHit: 12 };
 
-/** Scan: how close the ship must be, and how long the beam must hold on target. */
-export const SCAN = { range: 150, seconds: 0.9 };
-/** Harvest: how close, and how many resource units a second the beam pulls in. */
-export const HARVEST = { range: 90, rate: 6 };
+/** Scan: how close the ship must be, and how long the beam must hold on target.
+ * Balance: the lock itself was the slow part at 0.9 s — the skill is staying in
+ * range, not waiting, so the beam lands in 0.75 s. */
+export const SCAN = { range: 150, seconds: 0.75 };
+/** Harvest: how close, and how many resource units a second the beam pulls in.
+ * Balance: 6 units/s made the haul feel slow against the flight time between
+ * worlds; 8 keeps a full site to about 6 seconds of beam time. */
+export const HARVEST = { range: 90, rate: 8 };
 
 export const SCORE = {
   scan: 500,
@@ -53,7 +61,13 @@ export const SCORE = {
 export const ASTEROIDS = { count: 26, minRadius: 12, maxRadius: 34, maxDrift: 26 };
 
 /** Drifting fuel caches a surveyor can pick up out in the dark. */
-export const CACHES = { count: 3 };
+export const CACHES = { count: 3, pickupRadius: 46 };
+
+/** The beam: how fast a dropped scan lock decays (progress per second). */
+export const BEAM = { lockDecay: 1.0 };
+
+/** The star-chart minimap in the HUD's bottom-right corner. */
+export const MINIMAP = { width: 220, height: 142, margin: 16 };
 
 /** The seven places worth reaching. kind is the resource the site holds. */
 export const SITES = [

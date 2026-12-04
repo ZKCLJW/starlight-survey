@@ -2,9 +2,18 @@
 // home station, on a 3400 x 2200 star map. The world is pure logic — it takes a plain
 // input object each fixed step and returns an event bitmask, so the screenshot
 // autopilot can drive the same rules the player plays.
-
+//
+// One step runs as named phases, in order: steer and thrust (updateShip), refuel at
+// home base, the beam (updateBeam), caches, then asteroids. The beam is a small
+// state machine of its own: idle, or locked onto one site scanning or harvesting.
+// It locks onto the nearest site in range for the key being held, advances the lock
+// each step, and lets a half-finished scan lock decay when the key is released —
+// drifting out of range freezes the lock instead, so a lock is never lost to a
+// wobble. The beam's mode, site and progress are on state.beam for the HUD's meter
+// and the renderer's lock-on reticle; scanningSite / harvestingSite stay as the
+// simpler flags the beam drawing reads.
 import {
-  ASTEROIDS, CACHES, FUEL, HARVEST, HULL, SCAN, SCORE, SHIP, SITES, STATION, WORLD,
+  ASTEROIDS, BEAM, CACHES, FUEL, HARVEST, HULL, SCAN, SCORE, SHIP, SITES, STATION, WORLD,
 } from './config.js';
 import { makeRandom, range, rangeInt } from './random.js';
 
@@ -105,6 +114,8 @@ export function createWorld(seed) {
       refuelling: false,
       scanningSite: null,
       harvestingSite: null,
+      /** The beam's own state machine: idle, or locked onto a site scanning/harvesting. */
+      beam: { mode: 'idle', site: null, progress: 0 },
       lastHitAt: -10,
       log: [{ text: 'Lantern Station: survey window open. Chart all 7 sites.', at: 0 }],
     };
@@ -115,6 +126,7 @@ export function createWorld(seed) {
     if (state.log.length > 8) state.log.shift();
   }
 
+  /** Nearest site passing `predicate`, with its edge distance from the ship. */
   function nearestSite(predicate) {
     let best = null;
     let bestD = Infinity;
@@ -129,31 +141,28 @@ export function createWorld(seed) {
     return best === null ? null : { site: best, edge: bestD };
   }
 
-  function step(dt, input, attract) {
-    let events = EVENT_NONE;
+  /** Title-screen drift: the ship circles home base while the map breathes. */
+  function stepAttract(dt) {
     const ship = state.ship;
-    if (attract) {
-      // Title-screen drift: the ship circles home base while the map breathes.
-      const dx = ship.x - STATION.x;
-      const dy = ship.y - STATION.y;
-      const orbit = Math.atan2(dy, dx) + Math.PI / 2;
-      ship.angle = turnToward(ship.angle, orbit, SHIP.turn * dt);
-      ship.vx = Math.cos(ship.angle) * 46;
-      ship.vy = Math.sin(ship.angle) * 46;
-      ship.x += ship.vx * dt;
-      ship.y += ship.vy * dt;
-      for (const rock of state.asteroids) {
-        rock.x += rock.vx * dt;
-        rock.y += rock.vy * dt;
-        rock.rot += rock.spin * dt;
-      }
-      return events;
+    const dx = ship.x - STATION.x;
+    const dy = ship.y - STATION.y;
+    const orbit = Math.atan2(dy, dx) + Math.PI / 2;
+    ship.angle = turnToward(ship.angle, orbit, SHIP.turn * dt);
+    ship.vx = Math.cos(ship.angle) * 46;
+    ship.vy = Math.sin(ship.angle) * 46;
+    ship.x += ship.vx * dt;
+    ship.y += ship.vy * dt;
+    for (const rock of state.asteroids) {
+      rock.x += rock.vx * dt;
+      rock.y += rock.vy * dt;
+      rock.rot += rock.spin * dt;
     }
+    return EVENT_NONE;
+  }
 
-    state.time += dt;
-    if (ship.invuln > 0) ship.invuln -= dt;
-
-    // --- steering and thrust ---
+  /** Steering, thrust, brake, drag, top speed and the world edge. */
+  function updateShip(dt, input) {
+    const ship = state.ship;
     let thrusting = false;
     if (input.mouse && input.mouse.down && input.mouseWorld) {
       const want = Math.atan2(input.mouseWorld.y - ship.y, input.mouseWorld.x - ship.x);
@@ -192,76 +201,100 @@ export function createWorld(seed) {
     if (ship.y < SHIP.radius) { ship.y = SHIP.radius; ship.vy = Math.abs(ship.vy) * 0.4; }
     if (ship.y > WORLD.height - SHIP.radius) { ship.y = WORLD.height - SHIP.radius; ship.vy = -Math.abs(ship.vy) * 0.4; }
     ship.thrusting = thrusting;
+  }
 
-    // --- refuel at home base ---
+  /** Refuel at home base; out of fuel, drifting on empty is a countdown to stranded. */
+  function updateFuel(dt) {
+    let events = EVENT_NONE;
+    const ship = state.ship;
     const stationD = dist(ship.x, ship.y, STATION.x, STATION.y);
     state.refuelling = stationD < STATION.refuelRange && ship.fuel < FUEL.max;
     if (state.refuelling) {
       ship.fuel = Math.min(FUEL.max, ship.fuel + FUEL.stationRate * dt);
       events |= EVENT_REFUEL;
     }
-
-    // --- out of fuel: drifting on empty is a countdown to stranded ---
     if (ship.fuel <= 0) {
       state.emptyTimer += dt;
       if (state.emptyTimer > 4 && !state.over) {
         state.over = true;
         state.overReason = 'fuel';
         events |= EVENT_OVER;
-        return events;
       }
     } else {
       state.emptyTimer = 0;
     }
+    return events;
+  }
 
-    // --- scan: hold the beam on an uncharted site in range ---
-    const unscanned = nearestSite((site) => !site.scanned);
+  /** One scan lock advancing: hold the beam on an uncharted site in range. */
+  function updateScan(dt, input, unscanned) {
+    let events = EVENT_NONE;
     state.scanningSite = null;
-    if (unscanned && unscanned.edge < SCAN.range) {
-      if (input.scan) {
-        const site = unscanned.site;
-        site.scanProgress += dt / SCAN.seconds;
-        state.scanningSite = site;
-        events |= EVENT_SCAN_TICK;
-        if (site.scanProgress >= 1) {
-          site.scanned = true;
-          site.scanProgress = 0;
-          state.scannedCount += 1;
-          state.score += SCORE.scan;
-          addLog(`SCAN: ${site.name} — ${site.blurb}.`);
-          events |= EVENT_DISCOVER;
-          if (state.scannedCount === SITES.length && !state.complete) {
-            state.complete = true;
-            state.timeBonus = Math.max(0, Math.round((SCORE.timeParSeconds - state.time) * SCORE.timePerSecond));
-            state.score += state.timeBonus;
-            addLog(`SURVEY COMPLETE — all 7 sites charted. Time bonus +${state.timeBonus}.`);
-            events |= EVENT_COMPLETE;
-          }
-        }
-      } else {
-        unscanned.site.scanProgress = Math.max(0, unscanned.site.scanProgress - dt);
+    if (!unscanned || unscanned.edge >= SCAN.range) return events;
+    const site = unscanned.site;
+    if (!input.scan) {
+      // Beam released while the target is still in range: the lock decays.
+      site.scanProgress = Math.max(0, site.scanProgress - BEAM.lockDecay * dt);
+      return events;
+    }
+    site.scanProgress += dt / SCAN.seconds;
+    state.scanningSite = site;
+    state.beam = { mode: 'scan', site, progress: site.scanProgress };
+    events |= EVENT_SCAN_TICK;
+    if (site.scanProgress >= 1) {
+      site.scanned = true;
+      site.scanProgress = 0;
+      state.scannedCount += 1;
+      state.score += SCORE.scan;
+      addLog(`SCAN: ${site.name} — ${site.blurb}.`);
+      events |= EVENT_DISCOVER;
+      if (state.scannedCount === SITES.length && !state.complete) {
+        state.complete = true;
+        state.timeBonus = Math.max(0, Math.round((SCORE.timeParSeconds - state.time) * SCORE.timePerSecond));
+        state.score += state.timeBonus;
+        addLog(`SURVEY COMPLETE — all 7 sites charted. Time bonus +${state.timeBonus}.`);
+        events |= EVENT_COMPLETE;
       }
     }
+    return events;
+  }
 
-    // --- harvest: hold the beam on a charted site that still holds resource ---
-    const harvestable = nearestSite((site) => site.scanned && site.remaining > 0);
+  /** One harvest lock advancing: hold the beam on a charted site that still holds resource. */
+  function updateHarvest(dt, input, harvestable) {
+    let events = EVENT_NONE;
     state.harvestingSite = null;
-    if (harvestable && harvestable.edge < HARVEST.range && input.harvest) {
-      const site = harvestable.site;
-      const pulled = Math.min(HARVEST.rate * dt, site.remaining);
-      site.remaining -= pulled;
-      state.cargo[site.kind] += pulled;
-      state.score += SCORE.perUnit * pulled;
-      state.harvestingSite = site;
-      events |= EVENT_HARVEST;
-      if (site.remaining <= 0) addLog(`${site.name} depleted — ${site.resource} exhausted.`);
-    }
+    if (!harvestable || harvestable.edge >= HARVEST.range || !input.harvest) return events;
+    const site = harvestable.site;
+    const pulled = Math.min(HARVEST.rate * dt, site.remaining);
+    site.remaining -= pulled;
+    state.cargo[site.kind] += pulled;
+    state.score += SCORE.perUnit * pulled;
+    state.harvestingSite = site;
+    // A scan in the same step owns the beam display; harvest reports through its own flag.
+    if (state.beam.mode !== 'scan') state.beam = { mode: 'harvest', site, progress: site.remaining / site.amount };
+    events |= EVENT_HARVEST;
+    if (site.remaining <= 0) addLog(`${site.name} depleted — ${site.resource} exhausted.`);
+    return events;
+  }
 
-    // --- fuel caches drifting in the dark ---
+  /** The beam: lock onto the nearest site in range for the key held, advance the lock. */
+  function updateBeam(dt, input) {
+    state.beam = { mode: 'idle', site: null, progress: 0 };
+    const unscanned = nearestSite((site) => !site.scanned);
+    const harvestable = nearestSite((site) => site.scanned && site.remaining > 0);
+    let events = updateScan(dt, input, unscanned);
+    events |= updateHarvest(dt, input, harvestable);
+    return events;
+  }
+
+  /** Fuel caches drifting in the dark. */
+  function updateCaches(dt) {
+    let events = EVENT_NONE;
+    const ship = state.ship;
     for (const cache of state.caches) {
       if (cache.taken) continue;
       cache.bob += dt;
-      if (dist(ship.x, ship.y, cache.x, cache.y) < 46) {
+      if (dist(ship.x, ship.y, cache.x, cache.y) < CACHES.pickupRadius) {
         cache.taken = true;
         ship.fuel = Math.min(FUEL.max, ship.fuel + FUEL.cacheBonus);
         state.score += SCORE.cache;
@@ -269,8 +302,13 @@ export function createWorld(seed) {
         events |= EVENT_CACHE;
       }
     }
+    return events;
+  }
 
-    // --- asteroids drift, and hurt when they hit ---
+  /** Asteroids drift, wrap round the map edge, and hurt when they hit. */
+  function updateAsteroids(dt) {
+    let events = EVENT_NONE;
+    const ship = state.ship;
     for (const rock of state.asteroids) {
       rock.x += rock.vx * dt;
       rock.y += rock.vy * dt;
@@ -300,7 +338,21 @@ export function createWorld(seed) {
         }
       }
     }
+    return events;
+  }
 
+  function step(dt, input, attract) {
+    if (attract) return stepAttract(dt);
+    state.time += dt;
+    const ship = state.ship;
+    if (ship.invuln > 0) ship.invuln -= dt;
+
+    updateShip(dt, input);
+    let events = updateFuel(dt);
+    if (events & EVENT_OVER) return events;
+    events |= updateBeam(dt, input);
+    events |= updateCaches(dt);
+    events |= updateAsteroids(dt);
     return events;
   }
 

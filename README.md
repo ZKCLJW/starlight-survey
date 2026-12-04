@@ -9,7 +9,10 @@ Hollowmoon, the shattered Cinder Ring, and the humming Aurora Gate. Fly out from
 Lantern Station, hold the scan beam on a world to chart it and log what you found,
 then harvest its Magma Ore, Brine Ice or Sun Crystal with the tractor beam. Fuel is
 the route decision: thrust burns it, the station refills it, and three fuel caches
-drift in the dark. Asteroids in the belt will dent your hull. Chart all seven worlds
+drift in the dark — marked as gold diamonds on the star-chart minimap, which also
+draws a dashed guide line to the nearest uncharted world. A beam meter above the
+hint bar shows the scan lock filling or the resource left while harvesting.
+Asteroids in the belt will dent your hull. Chart all seven worlds
 for the survey-complete screen, with a time bonus for a fast survey.
 
 Controls: W / ↑ thrust, A D / ← → turn, S / ↓ retro-brake, E scan, hold Space
@@ -21,8 +24,11 @@ assets, no network.
 
 - `game/index.html` — the page; loads `game/src/main.js` as a module.
 - `game/src/config.js` — every tuning number, colour and place name.
-- `game/src/world.js` — the simulation (ship physics, sites, asteroids, scan, harvest, fuel, log).
-- `game/src/render.js` — canvas drawing: star map, planets, ship, HUD, log, star chart, screens.
+- `game/src/world.js` — the simulation (ship physics, sites, asteroids, beam state
+  machine for scan/harvest, fuel, log), stepping through named phases.
+- `game/src/render.js` — canvas drawing: star map, planets, ship, screens.
+- `game/src/hud.js` — the HUD: top bar, discovery log, star-chart minimap, context
+  hint, beam meter.
 - `game/src/input.js` — keyboard and mouse intent.
 - `game/src/audio.js` — WebAudio synth effects and the ambient pad.
 - `game/src/random.js` — seeded random for repeatable staged scenes.
