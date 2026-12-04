@@ -1,469 +1,450 @@
-// The simulation: one survey ship, seven sites, an asteroid belt, fuel caches and a
-// home station, on a 3400 x 2200 star map. The world is pure logic — it takes a plain
-// input object each fixed step and returns an event bitmask, so the screenshot
-// autopilot can drive the same rules the player plays.
+// Starlight Survey — the world and its rules.
 //
-// Shape of the module: a seeded WorldBuilder constructs the map declaratively
-// (sites, then the belt, then the caches — that draw order is the map's identity),
-// and one live step runs as named phases in order: steer and thrust, refuel at
-// home base, the beam, caches, then asteroids. The beam is a small state machine
-// of its own: idle, or locked onto one site scanning or harvesting. It locks onto
-// the nearest site in range for the key being held, advances the lock each step,
-// and lets a half-finished scan lock decay when the key is released — drifting out
-// of range freezes the lock instead, so a lock is never lost to a wobble. The
-// beam's mode, site and progress are on state.beam for the HUD's meter and the
-// renderer's lock-on reticle; scanningSite / harvestingSite stay as the simpler
-// flags the beam drawing reads.
+// One job: the whole simulation. It owns the game state (ship, worlds,
+// asteroids, fuel, hull, cargo, log), steps it forward from the input,
+// and answers the public queries the page exposes. It draws nothing and
+// makes no sound; it reports what happened through g.events, which the
+// bootstrap drains each frame and turns into audio.
+
 import {
-  ASTEROIDS, BEAM, CACHES, FUEL, HARVEST, HULL, SCAN, SCORE, SHIP, SITES, STATION, WORLD,
+  BEAMS, BELT, CACHE_SPOTS, ECONOMY, MAP_HEIGHT, MAP_WIDTH,
+  RESOURCES, SCORING, SHIP, STATION, WORLD_SEED, WORLDS,
 } from './config.js';
-import { makeRandom, range, rangeInt } from './random.js';
+import { createRng, makeNebulae, makeStarfield, range } from './random.js';
 
-export const EVENT_NONE = 0;
-export const EVENT_DISCOVER = 1;
-export const EVENT_HARVEST = 2;
-export const EVENT_DAMAGE = 4;
-export const EVENT_CACHE = 8;
-export const EVENT_COMPLETE = 16;
-export const EVENT_OVER = 32;
-export const EVENT_REFUEL = 64;
-export const EVENT_SCAN_TICK = 128;
+/** The opening line of every fresh run's discovery log. */
+const OPENING_LOG = 'Lanternwing away — chart all seven worlds of the Reach.';
 
-function twoDigits(n) {
-  return String(n).padStart(2, '0');
-}
-
-/** Format mission clock seconds as T+MM:SS. */
-export function formatClock(seconds) {
-  const total = Math.max(0, Math.floor(seconds));
-  return `T+${twoDigits(Math.floor(total / 60))}:${twoDigits(total % 60)}`;
-}
-
-function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
-
-/** Wrap an angle difference into (-PI, PI], taking the short way round. */
-function wrapAngle(diff) {
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  return diff;
-}
-
-/** Turn `angle` toward `target` by at most `maxStep` radians, taking the short way round. */
-export function turnToward(angle, target, maxStep) {
-  const diff = wrapAngle(target - angle);
-  if (Math.abs(diff) <= maxStep) return target;
-  return angle + Math.sign(diff) * maxStep;
-}
-
-/** Seeded surface detail per site, drawn by the renderer: craters and bands. */
-function buildSites(rand) {
-  return SITES.map((def) => {
-    const spots = [];
-    const count = def.feature === 'craters' ? 14 : 8;
-    for (let i = 0; i < count; i += 1) {
-      spots.push({
-        angle: rand() * Math.PI * 2,
-        dist: range(rand, 0.15, 0.85),
-        r: range(rand, 0.06, 0.2),
-        shade: rand(),
-      });
-    }
-    return { ...def, scanned: false, remaining: def.amount, scanProgress: 0, spots };
-  });
-}
-
-/** A diagonal belt the survey route crosses, plus a few strays. */
-function buildAsteroids(rand) {
+/** Build the asteroid belt from the seed: a band of rock crossing the chart. */
+function makeAsteroids() {
+  const rng = createRng(WORLD_SEED + 31);
   const rocks = [];
-  for (let i = 0; i < ASTEROIDS.count; i += 1) {
-    const t = rand();
-    const along = t * 3000 + 200;
-    const across = (rand() - 0.5) * 420;
+  const dx = BELT.toX - BELT.fromX;
+  const dy = BELT.toY - BELT.fromY;
+  const len = Math.hypot(dx, dy);
+  const nx = -dy / len;
+  const ny = dx / len;
+  for (let i = 0; i < BELT.count; i++) {
+    const t = rng();
+    const off = (rng() - 0.5) * 2 * BELT.spread;
+    const speed = range(rng, BELT.minSpeed, BELT.maxSpeed);
+    const drift = rng() * Math.PI * 2;
+    const verts = [];
+    const points = 9;
+    for (let p = 0; p < points; p++) verts.push(range(rng, 0.72, 1.18));
     rocks.push({
-      x: along + across * 0.4,
-      y: 500 + along * 0.42 + across,
-      vx: range(rand, -ASTEROIDS.maxDrift, ASTEROIDS.maxDrift),
-      vy: range(rand, -ASTEROIDS.maxDrift, ASTEROIDS.maxDrift),
-      r: range(rand, ASTEROIDS.minRadius, ASTEROIDS.maxRadius),
-      rot: rand() * Math.PI * 2,
-      spin: range(rand, -0.4, 0.4),
-      seed: rangeInt(rand, 1, 99999),
+      x: BELT.fromX + dx * t + nx * off,
+      y: BELT.fromY + dy * t + ny * off,
+      vx: Math.cos(drift) * speed,
+      vy: Math.sin(drift) * speed,
+      r: range(rng, BELT.minRadius, BELT.maxRadius),
+      rot: rng() * Math.PI * 2,
+      vr: range(rng, -0.5, 0.5),
+      verts,
     });
   }
   return rocks;
 }
 
-/** The three fuel caches, at fixed spots, each with a seeded bob phase. */
-function buildCaches(rand) {
-  const spots = [[900, 1050], [2450, 900], [2100, 1750]];
-  return spots.map(([x, y]) => ({ x, y, taken: false, bob: rand() * Math.PI * 2 }));
+/** Fresh fuel caches, each on its slow drift. */
+function makeCaches() {
+  const rng = createRng(WORLD_SEED + 7);
+  return CACHE_SPOTS.map((spot) => ({
+    x: spot.x,
+    y: spot.y,
+    vx: range(rng, -6, 6),
+    vy: range(rng, -6, 6),
+    phase: rng() * Math.PI * 2,
+    taken: false,
+  }));
 }
 
-function buildShip() {
-  return {
-    x: STATION.x, y: STATION.y - 130, vx: 0, vy: 0, angle: -Math.PI / 2,
-    fuel: FUEL.max, hull: HULL.max, invuln: 0, thrusting: false,
+/** Fresh per-run copies of the world table, with survey state attached. */
+function makeWorlds() {
+  return WORLDS.map((def) => ({
+    ...def,
+    charted: false,
+    yieldLeft: BEAMS.worldYield,
+    scanProgress: 0,
+  }));
+}
+
+/** A brand-new game: title screen, ship parked by the station. */
+export function createGame() {
+  const g = {
+    screen: 'title',
+    time: 0,
+    elapsed: 0,
+    score: 0,
+    chartedCount: 0,
+    fuel: ECONOMY.fuelStart,
+    hull: ECONOMY.hullStart,
+    cargo: { ore: 0, ice: 0, crystal: 0 },
+    ship: {
+      x: SHIP.spawnX, y: SHIP.spawnY, vx: 0, vy: 0,
+      angle: SHIP.spawnAngle, thrusting: false,
+    },
+    worlds: makeWorlds(),
+    asteroids: makeAsteroids(),
+    caches: makeCaches(),
+    station: { ...STATION },
+    log: [],
+    particles: [],
+    events: [],
+    scan: null,
+    harvest: null,
+    beam: null,
+    invuln: 0,
+    shake: 0,
+    nearStation: false,
+    timeBonus: 0,
+    finalScore: 0,
+    endReason: null,
+    frozen: false,
+    viewW: 1280,
+    viewH: 720,
+    stars: makeStarfield(WORLD_SEED, MAP_WIDTH, MAP_HEIGHT),
+    nebulae: makeNebulae(WORLD_SEED, MAP_WIDTH, MAP_HEIGHT),
+    scanTickAt: 0,
   };
+  addLog(g, OPENING_LOG);
+  return g;
 }
 
-export function createWorld(seed) {
-  let rand = makeRandom(seed);
-  let state = null;
+/** Add a line to the discovery log, stamped with the run clock. */
+export function addLog(g, text) {
+  g.log.push({ t: g.elapsed, text });
+  if (g.log.length > 40) g.log.shift();
+}
 
-  /** The whole map, built in one draw order: sites, belt, caches. */
-  function buildState() {
-    rand = makeRandom(seed);
-    return {
-      ship: buildShip(),
-      sites: buildSites(rand),
-      asteroids: buildAsteroids(rand),
-      caches: buildCaches(rand),
-      cargo: { ore: 0, ice: 0, crystal: 0 },
-      score: 0,
-      time: 0,
-      scannedCount: 0,
-      complete: false,
-      timeBonus: 0,
-      over: false,
-      overReason: null,
-      emptyTimer: 0,
-      refuelling: false,
-      scanningSite: null,
-      harvestingSite: null,
-      /** The beam's own state machine: idle, or locked onto a site scanning/harvesting. */
-      beam: { mode: 'idle', site: null, progress: 0 },
-      lastHitAt: -10,
-      log: [{ text: 'Lantern Station: survey window open. Chart all 7 sites.', at: 0 }],
-    };
-  }
+/** Reset the run's mutable state; the caller picks the screen after. */
+function resetRun(g) {
+  g.elapsed = 0;
+  g.score = 0;
+  g.chartedCount = 0;
+  g.fuel = ECONOMY.fuelStart;
+  g.hull = ECONOMY.hullStart;
+  g.cargo = { ore: 0, ice: 0, crystal: 0 };
+  g.ship = {
+    x: SHIP.spawnX, y: SHIP.spawnY, vx: 0, vy: 0,
+    angle: SHIP.spawnAngle, thrusting: false,
+  };
+  g.worlds = makeWorlds();
+  g.asteroids = makeAsteroids();
+  g.caches = makeCaches();
+  g.log = [];
+  g.particles = [];
+  g.events = [];
+  g.scan = null;
+  g.harvest = null;
+  g.beam = null;
+  g.invuln = 0;
+  g.shake = 0;
+  g.nearStation = false;
+  g.timeBonus = 0;
+  g.finalScore = 0;
+  g.endReason = null;
+  addLog(g, OPENING_LOG);
+}
 
-  function addLog(text) {
-    state.log.push({ text, at: state.time });
-    if (state.log.length > 8) state.log.shift();
-  }
+/** Start a fresh run from the title or an end screen. */
+export function startRun(g) {
+  resetRun(g);
+  g.screen = 'play';
+  g.events.push('click');
+}
 
-  /** End the run through the shared game-over path. */
-  function endRun(reason) {
-    state.over = true;
-    state.overReason = reason;
-  }
-
-  /** The ship's distance to a site's edge (negative when overlapping it). */
-  function edgeDistance(site) {
-    return dist(state.ship.x, state.ship.y, site.x, site.y) - site.radius;
-  }
-
-  /** Nearest site passing `predicate`, with its edge distance from the ship. */
-  function nearestSite(predicate) {
-    let best = null;
-    let bestD = Infinity;
-    for (const site of state.sites) {
-      if (!predicate(site)) continue;
-      const d = edgeDistance(site);
-      if (d < bestD) {
-        bestD = d;
-        best = site;
-      }
+/** The nearest world whose centre is within its radius plus extra. */
+function nearestWorld(g, extra, onlyUncharted, onlyYield) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const w of g.worlds) {
+    if (onlyUncharted && w.charted) continue;
+    if (onlyYield && w.yieldLeft <= 0) continue;
+    const d = Math.hypot(g.ship.x - w.x, g.ship.y - w.y);
+    const reach = w.radius + extra;
+    if (d <= reach && d < bestDist) {
+      best = w;
+      bestDist = d;
     }
-    return best === null ? null : { site: best, edge: bestD };
+  }
+  return best;
+}
+
+/** Spawn a burst of sparks at a point. */
+function burst(g, x, y, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = speed * (0.3 + Math.random() * 0.7);
+    g.particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: 0.5 + Math.random() * 0.5, maxLife: 1,
+      color, size: 1.5 + Math.random() * 2,
+    });
+  }
+  if (g.particles.length > 320) g.particles.splice(0, g.particles.length - 320);
+}
+
+/** Mark a world charted: points, a log line, a burst and a chime. */
+function chartWorld(g, world) {
+  world.charted = true;
+  world.scanProgress = 0;
+  g.chartedCount += 1;
+  g.score += SCORING.chartPoints;
+  const resource = RESOURCES[world.resource];
+  addLog(g, `Charted ${world.name} — ${world.blurb}; ${resource.name} surveyed.`);
+  burst(g, world.x, world.y, resource.color, 26, 190);
+  g.events.push('charted');
+  if (g.chartedCount >= g.worlds.length) {
+    g.timeBonus = Math.max(0, Math.round((SCORING.timeBonusWindow - g.elapsed) * SCORING.timeBonusRate));
+    g.finalScore = Math.round(g.score) + g.timeBonus;
+    g.screen = 'complete';
+    g.events.push('complete');
+    addLog(g, `Survey complete — all seven worlds charted. Time bonus +${g.timeBonus}.`);
+  }
+}
+
+/** Turn the ship toward a heading, at most turnRate * dt. */
+function turnToward(ship, target, dt) {
+  let diff = target - ship.angle;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  const step = SHIP.turnRate * dt;
+  ship.angle += Math.max(-step, Math.min(step, diff));
+  return diff;
+}
+
+/** Fly the ship: keyboard thrust and turning, mouse steering, braking. */
+function flyShip(g, input, dt) {
+  const ship = g.ship;
+  let thrust = false;
+
+  if (input.held('KeyA')) ship.angle -= SHIP.turnRate * dt;
+  if (input.held('KeyD')) ship.angle += SHIP.turnRate * dt;
+  if (input.held('KeyW')) thrust = true;
+
+  if (input.mouse.down) {
+    const desired = Math.atan2(input.mouse.worldY - ship.y, input.mouse.worldX - ship.x);
+    const diff = turnToward(ship, desired, dt);
+    if (Math.abs(diff) < 0.7) thrust = true;
   }
 
-  /** Move one rock one step, wrapping round the map edge. */
-  function driftRock(rock, dt) {
+  if (input.held('KeyS')) {
+    const damp = Math.max(0, 1 - SHIP.brakeRate * dt);
+    ship.vx *= damp;
+    ship.vy *= damp;
+    if (g.fuel > 0) g.fuel = Math.max(0, g.fuel - ECONOMY.brakeBurn * dt);
+  }
+
+  if (thrust && g.fuel > 0) {
+    ship.vx += Math.cos(ship.angle) * SHIP.thrustAccel * dt;
+    ship.vy += Math.sin(ship.angle) * SHIP.thrustAccel * dt;
+    g.fuel = Math.max(0, g.fuel - ECONOMY.thrustBurn * dt);
+    const backX = ship.x - Math.cos(ship.angle) * 18;
+    const backY = ship.y - Math.sin(ship.angle) * 18;
+    g.particles.push({
+      x: backX, y: backY,
+      vx: -Math.cos(ship.angle) * 120 + (Math.random() - 0.5) * 40,
+      vy: -Math.sin(ship.angle) * 120 + (Math.random() - 0.5) * 40,
+      life: 0.35, maxLife: 0.35, color: '#ffb347', size: 2,
+    });
+  }
+  ship.thrusting = thrust && g.fuel > 0;
+
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (speed > SHIP.maxSpeed) {
+    ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
+    ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
+  }
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+  if (ship.x < SHIP.radius) { ship.x = SHIP.radius; ship.vx = Math.abs(ship.vx) * 0.4; }
+  if (ship.x > MAP_WIDTH - SHIP.radius) { ship.x = MAP_WIDTH - SHIP.radius; ship.vx = -Math.abs(ship.vx) * 0.4; }
+  if (ship.y < SHIP.radius) { ship.y = SHIP.radius; ship.vy = Math.abs(ship.vy) * 0.4; }
+  if (ship.y > MAP_HEIGHT - SHIP.radius) { ship.y = MAP_HEIGHT - SHIP.radius; ship.vy = -Math.abs(ship.vy) * 0.4; }
+}
+
+/** Run the scan beam while E is held near an uncharted world. */
+function runScan(g, input, dt) {
+  const target = nearestWorld(g, BEAMS.scanReach, true, false);
+  if (target !== null && input.held('KeyE')) {
+    target.scanProgress += dt / BEAMS.scanSeconds;
+    g.scan = { worldId: target.id, progress: Math.min(1, target.scanProgress) };
+    g.beam = { kind: 'scan', x: target.x, y: target.y, progress: target.scanProgress };
+    if (g.time - g.scanTickAt > 0.25) {
+      g.scanTickAt = g.time;
+      g.events.push('scanTick');
+    }
+    if (target.scanProgress >= 1) {
+      g.scan = null;
+      g.beam = null;
+      chartWorld(g, target);
+    }
+  } else {
+    if (target !== null) target.scanProgress = Math.max(0, target.scanProgress - dt * 2);
+    g.scan = null;
+    if (g.beam !== null && g.beam.kind === 'scan') g.beam = null;
+  }
+}
+
+/** Run the tractor beam while Space is held near a yielding world. */
+function runHarvest(g, input, dt) {
+  const target = nearestWorld(g, BEAMS.harvestReach, false, true);
+  if (target !== null && input.held('Space')) {
+    const amount = Math.min(BEAMS.harvestRate * dt, target.yieldLeft);
+    target.yieldLeft -= amount;
+    const resource = RESOURCES[target.resource];
+    const before = Math.floor(g.cargo[target.resource]);
+    g.cargo[target.resource] += amount;
+    g.score += amount * SCORING.perUnitPoints;
+    g.harvest = { worldId: target.id };
+    g.beam = { kind: 'harvest', x: target.x, y: target.y, progress: 1 - target.yieldLeft / BEAMS.worldYield };
+    if (Math.floor(g.cargo[target.resource]) > before) g.events.push('harvestTick');
+    if (Math.random() < dt * 14) {
+      g.particles.push({
+        x: target.x + (Math.random() - 0.5) * target.radius,
+        y: target.y + (Math.random() - 0.5) * target.radius,
+        vx: (g.ship.x - target.x) * 0.9,
+        vy: (g.ship.y - target.y) * 0.9,
+        life: 0.5, maxLife: 0.5, color: resource.color, size: 2,
+      });
+    }
+  } else {
+    g.harvest = null;
+    if (g.beam !== null && g.beam.kind === 'harvest') g.beam = null;
+  }
+}
+
+/** Drift the belt, refill at the station, catch fuel caches, take hits. */
+function runHazards(g, dt) {
+  for (const rock of g.asteroids) {
     rock.x += rock.vx * dt;
     rock.y += rock.vy * dt;
-    rock.rot += rock.spin * dt;
-    if (rock.x < -60) rock.x = WORLD.width + 60;
-    if (rock.x > WORLD.width + 60) rock.x = -60;
-    if (rock.y < -60) rock.y = WORLD.height + 60;
-    if (rock.y > WORLD.height + 60) rock.y = -60;
+    rock.rot += rock.vr * dt;
+    if (rock.x < -40) { rock.x = MAP_WIDTH + 40; }
+    if (rock.x > MAP_WIDTH + 40) { rock.x = -40; }
+    if (rock.y < -40) { rock.y = MAP_HEIGHT + 40; }
+    if (rock.y > MAP_HEIGHT + 40) { rock.y = -40; }
   }
 
-  /** Title-screen drift: the ship circles home base while the map breathes. */
-  function stepAttract(dt) {
-    const ship = state.ship;
-    const dx = ship.x - STATION.x;
-    const dy = ship.y - STATION.y;
-    const orbit = Math.atan2(dy, dx) + Math.PI / 2;
-    ship.angle = turnToward(ship.angle, orbit, SHIP.turn * dt);
-    ship.vx = Math.cos(ship.angle) * 46;
-    ship.vy = Math.sin(ship.angle) * 46;
-    ship.x += ship.vx * dt;
-    ship.y += ship.vy * dt;
-    for (const rock of state.asteroids) driftRock(rock, dt);
-    return EVENT_NONE;
+  const stationDist = Math.hypot(g.ship.x - g.station.x, g.ship.y - g.station.y);
+  const inStation = stationDist <= ECONOMY.stationRadius;
+  if (inStation && !g.nearStation) addLog(g, 'Docked at Lantern Station — tanks refilling.');
+  g.nearStation = inStation;
+  if (inStation && g.fuel < ECONOMY.fuelStart) {
+    g.fuel = Math.min(ECONOMY.fuelStart, g.fuel + ECONOMY.stationRefill * dt);
   }
 
-  /** Point the ship: mouse steering turns toward the cursor, keys turn by rate. */
-  function steerShip(dt, input) {
-    const ship = state.ship;
-    let thrusting = false;
-    if (input.mouse && input.mouse.down && input.mouseWorld) {
-      const want = Math.atan2(input.mouseWorld.y - ship.y, input.mouseWorld.x - ship.x);
-      ship.angle = turnToward(ship.angle, want, SHIP.turn * dt);
-      thrusting = true;
-    } else if (input.turn) {
-      ship.angle += input.turn * SHIP.turn * dt;
-    }
-    return thrusting;
-  }
-
-  /** Burn fuel to accelerate along the nose. */
-  function applyThrust(dt, input) {
-    const ship = state.ship;
-    if (!input.thrust || ship.fuel <= 0) return false;
-    ship.vx += Math.cos(ship.angle) * SHIP.accel * dt;
-    ship.vy += Math.sin(ship.angle) * SHIP.accel * dt;
-    ship.fuel = Math.max(0, ship.fuel - SHIP.fuelBurn * dt);
-    return true;
-  }
-
-  /** Retro-brake: shed speed along the velocity, burning a little fuel. */
-  function applyBrake(dt, input) {
-    const ship = state.ship;
-    if (!input.brake) return;
-    const speed = Math.hypot(ship.vx, ship.vy);
-    if (speed > 0) {
-      const drop = Math.min(speed, SHIP.brake * dt);
-      ship.vx -= (ship.vx / speed) * drop;
-      ship.vy -= (ship.vy / speed) * drop;
-      ship.fuel = Math.max(0, ship.fuel - SHIP.brakeBurn * dt);
+  for (const cache of g.caches) {
+    if (cache.taken) continue;
+    cache.x += cache.vx * dt;
+    cache.y += cache.vy * dt;
+    if (cache.x < 30 || cache.x > MAP_WIDTH - 30) cache.vx *= -1;
+    if (cache.y < 30 || cache.y > MAP_HEIGHT - 30) cache.vy *= -1;
+    const d = Math.hypot(g.ship.x - cache.x, g.ship.y - cache.y);
+    if (d <= ECONOMY.cacheRadius) {
+      cache.taken = true;
+      g.fuel = Math.min(ECONOMY.fuelStart, g.fuel + ECONOMY.cacheRefill);
+      addLog(g, 'Fuel cache recovered — tanks topped up.');
+      burst(g, cache.x, cache.y, '#7fd4ff', 18, 150);
+      g.events.push('pickup');
     }
   }
 
-  /** Drag, top speed, movement, and the world edge (a soft bounce). */
-  function integrateShip(dt) {
-    const ship = state.ship;
-    const dragFactor = Math.max(0, 1 - SHIP.drag * dt);
-    ship.vx *= dragFactor;
-    ship.vy *= dragFactor;
-    const speed = Math.hypot(ship.vx, ship.vy);
-    if (speed > SHIP.maxSpeed) {
-      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
-      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
-    }
-    ship.x += ship.vx * dt;
-    ship.y += ship.vy * dt;
-    if (ship.x < SHIP.radius) { ship.x = SHIP.radius; ship.vx = Math.abs(ship.vx) * 0.4; }
-    if (ship.x > WORLD.width - SHIP.radius) { ship.x = WORLD.width - SHIP.radius; ship.vx = -Math.abs(ship.vx) * 0.4; }
-    if (ship.y < SHIP.radius) { ship.y = SHIP.radius; ship.vy = Math.abs(ship.vy) * 0.4; }
-    if (ship.y > WORLD.height - SHIP.radius) { ship.y = WORLD.height - SHIP.radius; ship.vy = -Math.abs(ship.vy) * 0.4; }
-  }
-
-  /** Steering, thrust, brake, drag, top speed and the world edge. */
-  function updateShip(dt, input) {
-    const ship = state.ship;
-    const mouseThrust = steerShip(dt, input);
-    const keyThrust = applyThrust(dt, input);
-    applyBrake(dt, input);
-    integrateShip(dt);
-    ship.thrusting = mouseThrust || keyThrust;
-  }
-
-  /** Refuel at home base; out of fuel, drifting on empty is a countdown to stranded. */
-  function updateFuel(dt) {
-    let events = EVENT_NONE;
-    const ship = state.ship;
-    const stationD = dist(ship.x, ship.y, STATION.x, STATION.y);
-    state.refuelling = stationD < STATION.refuelRange && ship.fuel < FUEL.max;
-    if (state.refuelling) {
-      ship.fuel = Math.min(FUEL.max, ship.fuel + FUEL.stationRate * dt);
-      events |= EVENT_REFUEL;
-    }
-    if (ship.fuel <= 0) {
-      state.emptyTimer += dt;
-      if (state.emptyTimer > 4 && !state.over) {
-        endRun('fuel');
-        events |= EVENT_OVER;
-      }
-    } else {
-      state.emptyTimer = 0;
-    }
-    return events;
-  }
-
-  /** Point the beam at a site in a mode, with its lock progress. */
-  function lockBeam(mode, site, progress) {
-    state.beam = { mode, site, progress };
-  }
-
-  /** A scan lock completing: chart the site, score it, maybe finish the survey. */
-  function finishScan(site) {
-    let events = EVENT_DISCOVER;
-    site.scanned = true;
-    site.scanProgress = 0;
-    state.scannedCount += 1;
-    state.score += SCORE.scan;
-    addLog(`SCAN: ${site.name} — ${site.blurb}.`);
-    if (state.scannedCount === SITES.length && !state.complete) {
-      state.complete = true;
-      state.timeBonus = Math.max(0, Math.round((SCORE.timeParSeconds - state.time) * SCORE.timePerSecond));
-      state.score += state.timeBonus;
-      addLog(`SURVEY COMPLETE — all 7 sites charted. Time bonus +${state.timeBonus}.`);
-      events |= EVENT_COMPLETE;
-    }
-    return events;
-  }
-
-  /** Beam released while the target is still in range: the lock decays. */
-  function decayScanLock(site, dt) {
-    site.scanProgress = Math.max(0, site.scanProgress - BEAM.lockDecay * dt);
-  }
-
-  /** One scan lock advancing: hold the beam on an uncharted site in range. */
-  function updateScan(dt, input, unscanned) {
-    let events = EVENT_NONE;
-    state.scanningSite = null;
-    if (!unscanned || unscanned.edge >= SCAN.range) return events;
-    const site = unscanned.site;
-    if (!input.scan) {
-      decayScanLock(site, dt);
-      return events;
-    }
-    site.scanProgress += dt / SCAN.seconds;
-    state.scanningSite = site;
-    lockBeam('scan', site, site.scanProgress);
-    events |= EVENT_SCAN_TICK;
-    if (site.scanProgress >= 1) events |= finishScan(site);
-    return events;
-  }
-
-  /** One harvest lock advancing: hold the beam on a charted site that still holds resource. */
-  function updateHarvest(dt, input, harvestable) {
-    let events = EVENT_NONE;
-    state.harvestingSite = null;
-    if (!harvestable || harvestable.edge >= HARVEST.range || !input.harvest) return events;
-    const site = harvestable.site;
-    const pulled = Math.min(HARVEST.rate * dt, site.remaining);
-    site.remaining -= pulled;
-    state.cargo[site.kind] += pulled;
-    state.score += SCORE.perUnit * pulled;
-    state.harvestingSite = site;
-    // A scan in the same step owns the beam display; harvest reports through its own flag.
-    if (state.beam.mode !== 'scan') lockBeam('harvest', site, site.remaining / site.amount);
-    events |= EVENT_HARVEST;
-    if (site.remaining <= 0) addLog(`${site.name} depleted — ${site.resource} exhausted.`);
-    return events;
-  }
-
-  /** The beam: lock onto the nearest site in range for the key held, advance the lock. */
-  function updateBeam(dt, input) {
-    lockBeam('idle', null, 0);
-    const unscanned = nearestSite((site) => !site.scanned);
-    const harvestable = nearestSite((site) => site.scanned && site.remaining > 0);
-    let events = updateScan(dt, input, unscanned);
-    events |= updateHarvest(dt, input, harvestable);
-    return events;
-  }
-
-  /** One cache collected: fuel in, points in, log line out. */
-  function collectCache(cache) {
-    const ship = state.ship;
-    cache.taken = true;
-    ship.fuel = Math.min(FUEL.max, ship.fuel + FUEL.cacheBonus);
-    state.score += SCORE.cache;
-    addLog(`Recovered a fuel cache (+${FUEL.cacheBonus} FUEL).`);
-    return EVENT_CACHE;
-  }
-
-  /** Fuel caches drifting in the dark. */
-  function updateCaches(dt) {
-    let events = EVENT_NONE;
-    const ship = state.ship;
-    for (const cache of state.caches) {
-      if (cache.taken) continue;
-      cache.bob += dt;
-      if (dist(ship.x, ship.y, cache.x, cache.y) < CACHES.pickupRadius) {
-        events |= collectCache(cache);
+  if (g.invuln > 0) g.invuln -= dt;
+  if (g.invuln <= 0) {
+    for (const rock of g.asteroids) {
+      const d = Math.hypot(g.ship.x - rock.x, g.ship.y - rock.y);
+      if (d < rock.r + SHIP.radius) {
+        g.hull = Math.max(0, g.hull - ECONOMY.asteroidDamage);
+        g.invuln = ECONOMY.invulnSeconds;
+        g.shake = 7;
+        const nx = (g.ship.x - rock.x) / (d || 1);
+        const ny = (g.ship.y - rock.y) / (d || 1);
+        g.ship.vx += nx * 260;
+        g.ship.vy += ny * 260;
+        burst(g, g.ship.x, g.ship.y, '#ff6a4d', 22, 220);
+        addLog(g, `Asteroid strike — hull down ${ECONOMY.asteroidDamage}.`);
+        g.events.push('hit');
+        if (g.hull <= 0) endRun(g, 'hull');
+        break;
       }
     }
-    return events;
   }
+}
 
-  /** One rock hitting the ship: hull damage, a shove, and maybe the end of the run. */
-  function hitShip(rock, d) {
-    const ship = state.ship;
-    ship.hull -= HULL.asteroidHit;
-    ship.invuln = SHIP.invulnerable;
-    state.lastHitAt = state.time;
-    const push = Math.max(1, d);
-    ship.vx += ((ship.x - rock.x) / push) * 190;
-    ship.vy += ((ship.y - rock.y) / push) * 190;
-    addLog(`Hull strike — asteroid impact, -${HULL.asteroidHit} HULL.`);
-    let events = EVENT_DAMAGE;
-    if (ship.hull <= 0 && !state.over) {
-      ship.hull = 0;
-      endRun('hull');
-      events |= EVENT_OVER;
-    }
-    return events;
+/** Step the particles and the shake. */
+function runParticles(g, dt) {
+  for (const p of g.particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.life -= dt;
   }
+  g.particles = g.particles.filter((p) => p.life > 0);
+  if (g.shake > 0) g.shake = Math.max(0, g.shake - dt * 22);
+}
 
-  /** Asteroids drift, wrap round the map edge, and hurt when they hit. */
-  function updateAsteroids(dt) {
-    let events = EVENT_NONE;
-    const ship = state.ship;
-    for (const rock of state.asteroids) {
-      driftRock(rock, dt);
-      if (ship.invuln <= 0) {
-        const d = dist(ship.x, ship.y, rock.x, rock.y);
-        if (d < rock.r + SHIP.radius) {
-          events |= hitShip(rock, d);
-          if (events & EVENT_OVER) return events;
-        }
-      }
-    }
-    return events;
+/** One simulation step. The bootstrap calls this once per frame. */
+export function updateGame(g, input, dt) {
+  g.time += dt;
+  if (g.screen === 'title') {
+    if (input.wasPressed('Space')) startRun(g);
+    runParticles(g, dt);
+    return;
   }
-
-  /** The phases of one live step after the ship and fuel, each adding its events. */
-  const LIVE_PHASES = [
-    (dt, input) => updateBeam(dt, input),
-    (dt) => updateCaches(dt),
-    (dt) => updateAsteroids(dt),
-  ];
-
-  function step(dt, input, attract) {
-    if (attract) return stepAttract(dt);
-    state.time += dt;
-    const ship = state.ship;
-    if (ship.invuln > 0) ship.invuln -= dt;
-
-    updateShip(dt, input);
-    let events = updateFuel(dt);
-    if (events & EVENT_OVER) return events;
-    for (const phase of LIVE_PHASES) events |= phase(dt, input);
-    return events;
+  if (g.screen === 'over' || g.screen === 'complete') {
+    if (input.wasPressed('Space')) startRun(g);
+    runParticles(g, dt);
+    return;
   }
+  g.elapsed += dt;
+  flyShip(g, input, dt);
+  runScan(g, input, dt);
+  runHarvest(g, input, dt);
+  runHazards(g, dt);
+  runParticles(g, dt);
+}
 
-  function reset() {
-    state = buildState();
-  }
-
-  reset();
-
-  return {
-    get state() {
-      return state;
-    },
-    step,
-    reset,
-    /** Teleport the ship (tests and staging only): keeps velocity at zero. */
-    warp(x, y) {
-      state.ship.x = x;
-      state.ship.y = y;
-      state.ship.vx = 0;
-      state.ship.vy = 0;
-    },
-    /** End the run through the real game-over path (tests only). */
-    forceEnd(reason) {
-      if (state.over) return;
-      state.over = true;
-      state.overReason = reason;
-      if (reason === 'hull') state.ship.hull = 0;
-      if (reason === 'fuel') state.ship.fuel = 0;
-    },
+/** The public snapshot: screen, score, charted count, fuel, hull, cargo. */
+export function snapshot(g) {
+  const cargo = {
+    ore: Math.floor(g.cargo.ore),
+    ice: Math.floor(g.cargo.ice),
+    crystal: Math.floor(g.cargo.crystal),
   };
+  const out = {
+    screen: g.screen,
+    score: Math.round(g.score),
+    charted: g.chartedCount,
+    fuel: Math.round(g.fuel * 10) / 10,
+    hull: Math.round(g.hull * 10) / 10,
+    cargo,
+    time: Math.round(g.elapsed * 10) / 10,
+  };
+  if (g.screen === 'complete') {
+    out.timeBonus = g.timeBonus;
+    out.finalScore = g.finalScore;
+  }
+  return out;
+}
+
+/** Move the ship to a point, at rest, without spending fuel. */
+export function warpShip(g, x, y) {
+  g.ship.x = Math.max(SHIP.radius, Math.min(MAP_WIDTH - SHIP.radius, x));
+  g.ship.y = Math.max(SHIP.radius, Math.min(MAP_HEIGHT - SHIP.radius, y));
+  g.ship.vx = 0;
+  g.ship.vy = 0;
+}
+
+/** End the run: hull loss, or any other reason the caller names. */
+export function endRun(g, reason) {
+  if (g.screen !== 'play') return;
+  g.endReason = reason || 'hull';
+  if (g.endReason === 'hull') g.hull = 0;
+  g.screen = 'over';
+  g.beam = null;
+  g.scan = null;
+  g.harvest = null;
+  addLog(g, 'Lanternwing lost — the survey ends here.');
+  g.events.push('gameOver');
 }

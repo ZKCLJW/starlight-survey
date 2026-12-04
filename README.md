@@ -1,52 +1,67 @@
 # Starlight Survey
 
-An original space exploration game for make.fun's "Make the best space exploration game" bounty.
+A complete, original 2D space exploration game, played in a desktop
+browser from static files. Pilot the survey ship **Lanternwing**
+across the Lantern Reach, a 3400 by 2200 star chart with seven worlds
+worth reaching. Chart them all to complete the survey.
 
-You pilot the survey ship *Lanternwing* across the Lantern Reach, a 3400 × 2200 star
-map with seven worlds worth reaching: the lava world Emberfall, the ocean world
-Tideglass, the dune seas of Kestrel, the jungle world Vireo, the ice moon
-Hollowmoon, the shattered Cinder Ring, and the humming Aurora Gate. Fly out from
-Lantern Station, hold the scan beam on a world to chart it and log what you found,
-then harvest its Magma Ore, Brine Ice or Sun Crystal with the tractor beam. Fuel is
-the route decision: thrust burns it, the station refills it, and three fuel caches
-drift in the dark — marked as gold diamonds on the star-chart minimap, which also
-draws a dashed guide line to the nearest uncharted world. A beam meter above the
-hint bar shows the scan lock filling or the resource left while harvesting.
-Asteroids in the belt will dent your hull. Chart all seven worlds
-for the survey-complete screen, with a time bonus for a fast survey.
+## The worlds
 
-Controls: W / ↑ thrust, A D / ← → turn, S / ↓ retro-brake, E scan, hold Space
-harvest, mouse to steer and thrust toward the cursor, P pause, M mute. All art is
-drawn in code on a canvas and all sound is synthesised with WebAudio — no external
-assets, no network.
+- **Emberfall** — lava world, Magma Ore
+- **Tideglass** — ocean world, Brine Ice
+- **Kestrel** — dune world, Sun Crystal
+- **Vireo** — jungle world, Sun Crystal
+- **Hollowmoon** — ice world, Brine Ice
+- **Cinder Ring** — ringed world, Magma Ore
+- **Aurora Gate** — an anomaly, Sun Crystal
+
+## How to play
+
+- **W A S D** — thrust, turn and brake
+- **Mouse** — hold to steer and thrust toward the cursor
+- **E (hold)** — run the scan beam; chart a nearby world
+- **Space (hold)** — run the tractor beam; harvest a world's resource
+- **M** — mute the sound
+
+Fuel burns when you thrust or brake. The **Lantern Station** at the
+heart of the chart refills your tanks when you park close, and three
+fuel caches drift in the dark. The asteroid belt costs 12 hull a hit;
+at zero hull the survey ends. Charting a world scores 500 and writes
+a line to the discovery log; hauling cargo scores 10 a unit. Chart
+all seven for the Survey Complete screen and a time bonus.
+
+## Run it locally
+
+```
+node serve.ts --port 8080
+```
+
+Then open localhost:8080 in a desktop browser. All art is drawn in
+code on canvas and all sound is synthesised with WebAudio; the game
+loads no outside files and makes no network requests.
 
 ## Layout
 
-- `game/index.html` — the page; loads `game/src/main.js` as a module.
-- `game/src/config.js` — every tuning number, colour and place name.
-- `game/src/world.js` — the simulation (ship physics, sites, asteroids, beam state
-  machine for scan/harvest, fuel, log), stepping through named phases.
-- `game/src/render.js` — canvas drawing: star map, planets, ship, screens.
-- `game/src/hud.js` — the HUD: top bar, discovery log, star-chart minimap, context
-  hint, beam meter.
-- `game/src/input.js` — keyboard and mouse intent.
-- `game/src/audio.js` — WebAudio synth effects and the ambient pad.
-- `game/src/random.js` — seeded random for repeatable staged scenes.
-- `game/src/shots.js` — the `?shot=start|play|scan|end` screenshot scenes.
-- `main.ts` — hands the entry in: copies `game/` and `screenshots/` to the output
-  directory and writes `dossier.json` with `vendor/makefun-game.ts`.
-- `serve.ts` — local static server for `game/` on http://localhost:8080.
+- `game/index.html` — the page
+- `game/src/config.js` — tuning and the world table
+- `game/src/random.js` — seeded randomness (stars, belt, nebulae)
+- `game/src/input.js` — keyboard and mouse
+- `game/src/audio.js` — synthesised effects and ambient pad
+- `game/src/world.js` — the simulation: flight, beams, hazards, score
+- `game/src/render.js` — canvas drawing of the world
+- `game/src/hud.js` — HUD, title screen and end screens
+- `game/src/shots.js` — the four fixed screenshot scenes
+- `game/src/main.js` — bootstrap and game loop
+- `main.ts` — the hand-in program (copies game/ and screenshots/,
+  writes dossier.json)
+- `serve.ts` — the local static file server
+- `shots.json` — the four screenshots and their scenes
 
-## Run it
+## Hand in
 
 ```
-node serve.ts          # play at http://localhost:8080
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts   # build the hand-in
+MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-Screenshots in `screenshots/` are fixed scenes of the real game staged by
-`game/src/shots.js` through an autopilot (`?shot=` URLs listed in `shots.json`).
-
-[![make.fun · best-space-exploration-game-20261204-1200](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
-[![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/ZKCLJW/starlight-survey/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
-[![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/ZKCLJW/starlight-survey/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+This writes the game, the screenshots and `dossier.json` into `out/`.
+Running it twice into two directories produces byte-identical output.

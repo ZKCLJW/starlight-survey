@@ -1,193 +1,184 @@
-// All sound is synthesised with WebAudio: no audio files, no network. The context is
-// created on the first user gesture; every call is safe before that (a no-op), and the
-// screenshot scenes never touch it at all.
+// Starlight Survey — synthesised sound.
 //
-// Shape of the module: every sound is a Voice — an oscillator (or a looping noise
-// buffer for the engine) through a gain envelope — built from the tables below, so
-// adding or retuning a sound is one table row. Chimes and fanfares are note
-// schedules played through the same voice builder.
+// One job: every sound the game makes, built from oscillators and
+// filtered noise at run time. No audio files, no samples: a quiet
+// ambient pad underneath, and short effects for thrust, scanning,
+// charting, harvesting, pickups, impacts and the survey complete.
+// The audio graph is created on the first player gesture and every
+// method is a no-op until then, so headless runs stay silent and safe.
 
-const MASTER_VOLUME = 0.5;
-const PAD_VOLUME = 0.045;
-/** The slow pad's chord, in Hz. */
-const PAD_FREQUENCIES = [55, 82.4, 110.3];
-const THRUST_VOLUME = 0.12;
-const THRUST_FILTER_HZ = 420;
-
-/** One-shot tones: frequency, length, waveform, volume, optional slide target. */
-const TONES = {
-  scanPing: { freq: 880, dur: 0.5, type: 'sine', vol: 0.16, slideTo: 1760 },
-  scanTick: { freq: 1320, dur: 0.08, type: 'sine', vol: 0.07 },
-  harvestTick: { freq: 1900, dur: 0.05, type: 'square', vol: 0.035, jitter: 500 },
-  cache: { freq: 660, dur: 0.18, type: 'sine', vol: 0.15, slideTo: 990 },
-  damage: { freq: 110, dur: 0.25, type: 'sawtooth', vol: 0.22, slideTo: 55 },
-  refuel: { freq: 440, dur: 0.12, type: 'sine', vol: 0.06, slideTo: 660 },
-};
-
-/**
- * Note schedules: each note is a frequency, a delay in ms from the sequence start,
- * a length, a volume and an optional slide target. The waveform comes from the
- * caller (triangle for chimes, sawtooth for the game-over descent).
- */
-const SEQUENCES = {
-  // A rising three-note chime: a discovery landing.
-  discover: [
-    { freq: 523.25, at: 0, dur: 0.35, vol: 0.18, slideTo: null },
-    { freq: 659.25, at: 90, dur: 0.35, vol: 0.18, slideTo: null },
-    { freq: 783.99, at: 180, dur: 0.6, vol: 0.2, slideTo: null },
-  ],
-  // A small fanfare for a finished survey.
-  complete: [523.25, 659.25, 783.99, 1046.5].map((freq, i) => ({
-    freq, at: i * 130, dur: 0.7, vol: 0.2, slideTo: null,
-  })),
-  gameOver: [
-    { freq: 220, at: 0, dur: 0.9, vol: 0.16, slideTo: 55 },
-    { freq: 165, at: 200, dur: 1.1, vol: 0.14, slideTo: 41 },
-  ],
-};
-
-export function createAudio() {
+export function createSound() {
   let ctx = null;
   let master = null;
+  let padGain = null;
+  let thrustGain = null;
+  let thrustSource = null;
   let muted = false;
-  let padStarted = false;
-  /** The looping engine voice: { source, gain } once built, null before. */
-  let engine = null;
+  let lastHarvestTick = 0;
 
   function ensure() {
-    if (ctx) {
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-      return true;
-    }
+    if (ctx !== null) return true;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return false;
-      ctx = new AC();
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContext) return false;
+      ctx = new AudioContext();
       master = ctx.createGain();
-      master.gain.value = muted ? 0 : MASTER_VOLUME;
+      master.gain.value = muted ? 0 : 0.9;
       master.connect(ctx.destination);
       startPad();
+      startThrustLoop();
       return true;
     } catch {
+      ctx = null;
       return false;
     }
   }
 
-  /** One looping voice of the pad chord, slightly detuned so the hum breathes. */
-  function startPadVoice(freq, padGain) {
-    const osc = ctx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.value = freq;
-    osc.detune.value = (Math.random() - 0.5) * 8;
-    osc.connect(padGain);
-    osc.start();
-  }
-
-  /** A slow two-oscillator pad under everything, so the dark has a hum. */
+  /** The ambient pad: two low detuned sines breathing through a filter. */
   function startPad() {
-    if (padStarted || !ctx) return;
-    padStarted = true;
-    const padGain = ctx.createGain();
-    padGain.gain.value = PAD_VOLUME;
-    padGain.connect(master);
-    for (const freq of PAD_FREQUENCIES) startPadVoice(freq, padGain);
-  }
-
-  /** A short tone with an exponential decay — the one voice every sound is built from. */
-  function playTone(spec) {
-    if (!ctx || muted) return;
-    try {
-      const freq = spec.freq + (spec.jitter ? Math.random() * spec.jitter : 0);
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = spec.type;
-      osc.frequency.setValueAtTime(freq, ctx.currentTime);
-      if (spec.slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(1, spec.slideTo), ctx.currentTime + spec.dur);
-      gain.gain.setValueAtTime(spec.vol, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + spec.dur);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start();
-      osc.stop(ctx.currentTime + spec.dur + 0.02);
-    } catch {
-      // Sound is garnish: a failure here must never break the game.
-    }
-  }
-
-  /** Play a named note schedule; each note fires after its delay. */
-  function playSequence(name, type) {
-    for (const note of SEQUENCES[name]) {
-      setTimeout(() => playTone({ ...note, type }), note.at);
-    }
-  }
-
-  /** One second of white noise, looped: the raw material of the engine voice. */
-  function buildNoiseBuffer() {
-    const len = ctx.sampleRate;
-    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
-    return buffer;
-  }
-
-  /** Build the engine voice once: noise buffer, lowpass filter, gain, wired to master. */
-  function buildEngine() {
-    const source = ctx.createBufferSource();
-    source.buffer = buildNoiseBuffer();
-    source.loop = true;
+    padGain = ctx.createGain();
+    padGain.gain.value = 0.05;
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = THRUST_FILTER_HZ;
+    filter.frequency.value = 320;
+    filter.connect(padGain);
+    padGain.connect(master);
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = 0.07;
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.value = 0.025;
+    lfo.connect(lfoGain);
+    lfoGain.connect(padGain.gain);
+    lfo.start();
+    for (const freq of [55, 82.4, 110.3]) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      osc.detune.value = freq === 82.4 ? 4 : -3;
+      const voice = ctx.createGain();
+      voice.gain.value = 0.33;
+      osc.connect(voice);
+      voice.connect(filter);
+      osc.start();
+    }
+  }
+
+  /** A looped noise bed whose gain follows the throttle. */
+  function startThrustLoop() {
+    const length = ctx.sampleRate;
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+    thrustSource = ctx.createBufferSource();
+    thrustSource.buffer = buffer;
+    thrustSource.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    thrustGain = ctx.createGain();
+    thrustGain.gain.value = 0;
+    thrustSource.connect(filter);
+    filter.connect(thrustGain);
+    thrustGain.connect(master);
+    thrustSource.start();
+  }
+
+  /** A short tone with a pitch slide and a decay. */
+  function tone(freqFrom, freqTo, seconds, type, volume, when = 0) {
+    if (ctx === null) return;
+    const t0 = ctx.currentTime + when;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(20, freqFrom), t0);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqTo), t0 + seconds);
     const gain = ctx.createGain();
-    gain.gain.value = 0;
+    gain.gain.setValueAtTime(volume, t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + seconds);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + seconds + 0.05);
+  }
+
+  /** A short burst of filtered noise. */
+  function noiseBurst(seconds, filterFreq, volume) {
+    if (ctx === null) return;
+    const t0 = ctx.currentTime;
+    const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = filterFreq;
+    const gain = ctx.createGain();
+    gain.gain.value = volume;
     source.connect(filter);
     filter.connect(gain);
     gain.connect(master);
-    source.start();
-    return { source, gain };
-  }
-
-  /** Looping filtered noise while the engine burns; call every frame with the thrust level. */
-  function thrust(level) {
-    if (!ctx || muted) {
-      stopThrust();
-      return;
-    }
-    try {
-      if (!engine) engine = buildEngine();
-      engine.gain.gain.setTargetAtTime(level * THRUST_VOLUME, ctx.currentTime, 0.08);
-    } catch {
-      // See playTone(): sound never breaks the game.
-    }
-  }
-
-  function stopThrust() {
-    if (engine && ctx) {
-      try {
-        engine.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
-      } catch {
-        // Ignore.
-      }
-    }
+    source.start(t0);
   }
 
   return {
-    /** Call from a user gesture (launch, first key) so the context may start. */
-    unlock: ensure,
-    thrust,
-    scanPing() { playTone(TONES.scanPing); },
-    scanTick() { playTone(TONES.scanTick); },
-    discover() { playSequence('discover', 'triangle'); },
-    harvestTick() { playTone(TONES.harvestTick); },
-    cache() { playTone(TONES.cache); },
-    damage() { playTone(TONES.damage); },
-    refuel() { playTone(TONES.refuel); },
-    complete() { playSequence('complete', 'triangle'); },
-    gameOver() { playSequence('gameOver', 'sawtooth'); },
-    toggleMute() {
-      muted = !muted;
-      if (master && ctx) master.gain.setTargetAtTime(muted ? 0 : MASTER_VOLUME, ctx.currentTime, 0.05);
+    /** Create the graph; call from any player gesture. */
+    unlock() {
+      if (ensure() && ctx.state === 'suspended') ctx.resume().catch(() => {});
+    },
+    setMuted(value) {
+      muted = value;
+      if (master !== null) master.gain.value = value ? 0 : 0.9;
+    },
+    isMuted() {
       return muted;
+    },
+    /** Thrust noise follows the throttle, fading in and out. */
+    setThrust(on) {
+      if (ctx === null || thrustGain === null) return;
+      const target = on ? 0.16 : 0;
+      thrustGain.gain.setTargetAtTime(target, ctx.currentTime, 0.08);
+    },
+    /** A soft rising tick while the scan beam is sweeping. */
+    scanTick(progress) {
+      if (ctx === null) return;
+      tone(520 + progress * 420, 640 + progress * 420, 0.09, 'sine', 0.05);
+    },
+    /** A two-note chime when a world is charted. */
+    charted() {
+      tone(660, 660, 0.22, 'triangle', 0.16);
+      tone(990, 990, 0.34, 'triangle', 0.14, 0.09);
+    },
+    /** A quiet tick as each unit of cargo comes aboard. */
+    harvestTick() {
+      if (ctx === null) return;
+      const now = performance.now();
+      if (now - lastHarvestTick < 140) return;
+      lastHarvestTick = now;
+      tone(1180, 940, 0.06, 'sine', 0.05);
+    },
+    /** A bright blip when a fuel cache is picked up. */
+    pickup() {
+      tone(520, 880, 0.16, 'sine', 0.14);
+      tone(1040, 1320, 0.14, 'sine', 0.08, 0.06);
+    },
+    /** A low thud when rock meets hull. */
+    hit() {
+      noiseBurst(0.22, 240, 0.5);
+      tone(120, 48, 0.28, 'sawtooth', 0.2);
+    },
+    /** A click for starting a run. */
+    click() {
+      tone(440, 560, 0.07, 'square', 0.06);
+    },
+    /** A small ascending fanfare for the completed survey. */
+    complete() {
+      [523, 659, 784, 1046].forEach((freq, i) => tone(freq, freq, 0.4, 'triangle', 0.13, i * 0.13));
+    },
+    /** A falling tone for a lost ship. */
+    gameOver() {
+      tone(392, 392, 0.3, 'triangle', 0.14);
+      tone(311, 233, 0.6, 'triangle', 0.14, 0.22);
     },
   };
 }
