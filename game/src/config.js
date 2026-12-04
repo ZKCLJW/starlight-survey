@@ -1,6 +1,13 @@
 // Every tuning number, colour and place name for Starlight Survey in one place.
 // The world is a 3400 x 2200 star map; the renderer draws a 1280x720 camera window
 // that follows the survey ship, so no rule below depends on the screen size.
+//
+// Shape of the file: constants are grouped into tables by system (simulation, ship,
+// resources, scoring, hazards, sites, presentation) and the exported names are the
+// same ones the world, HUD and renderer already import — only the layout changed,
+// no value did.
+
+// ---- simulation geometry ----
 
 /** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
 export const STEP = 1 / 60;
@@ -10,6 +17,8 @@ export const WORLD = { width: 3400, height: 2200 };
 
 /** The camera window, in screen pixels. */
 export const VIEW = { width: 1280, height: 720 };
+
+// ---- the ship and its tanks ----
 
 export const SHIP = {
   radius: 14,
@@ -38,6 +47,8 @@ export const FUEL = { max: 100, stationRate: 30, cacheBonus: 40, lowWarn: 30 };
  * dangerous without a single graze deciding the run. */
 export const HULL = { max: 100, asteroidHit: 12 };
 
+// ---- the beam: scan and harvest ----
+
 /** Scan: how close the ship must be, and how long the beam must hold on target.
  * Balance: the lock itself was the slow part at 0.9 s — the skill is staying in
  * range, not waiting, so the beam lands in 0.75 s. */
@@ -46,6 +57,11 @@ export const SCAN = { range: 150, seconds: 0.75 };
  * Balance: 6 units/s made the haul feel slow against the flight time between
  * worlds; 8 keeps a full site to about 6 seconds of beam time. */
 export const HARVEST = { range: 90, rate: 8 };
+
+/** The beam: how fast a dropped scan lock decays (progress per second). */
+export const BEAM = { lockDecay: 1.0 };
+
+// ---- scoring ----
 
 export const SCORE = {
   scan: 500,
@@ -57,73 +73,57 @@ export const SCORE = {
   timePerSecond: 5,
 };
 
+// ---- hazards and pickups ----
+
 /** Asteroid belt: a diagonal band of drifting rocks the survey route crosses. */
 export const ASTEROIDS = { count: 26, minRadius: 12, maxRadius: 34, maxDrift: 26 };
 
 /** Drifting fuel caches a surveyor can pick up out in the dark. */
 export const CACHES = { count: 3, pickupRadius: 46 };
 
-/** The beam: how fast a dropped scan lock decays (progress per second). */
-export const BEAM = { lockDecay: 1.0 };
+// ---- the seven places worth reaching ----
 
-/** The star-chart minimap in the HUD's bottom-right corner. */
-export const MINIMAP = { width: 220, height: 142, margin: 16 };
-
-/** The seven places worth reaching. kind is the resource the site holds. */
-export const SITES = [
-  {
-    id: 'emberfall', name: 'Emberfall', kind: 'ore', resource: 'Magma Ore',
-    x: 560, y: 420, radius: 96, amount: 60,
-    blurb: 'rivers of magma, rich in Magma Ore',
-    colours: { deep: '#3d0f02', mid: '#8a2f06', light: '#ff7a1a', glow: '#ff9a3c' },
-    feature: 'caldera',
-  },
-  {
-    id: 'tideglass', name: 'Tideglass', kind: 'ice', resource: 'Brine Ice',
-    x: 2680, y: 520, radius: 104, amount: 60,
-    blurb: 'a world ocean under glass ice, rich in Brine Ice',
-    colours: { deep: '#03182e', mid: '#0b4a6b', light: '#4fc3e8', glow: '#7fd4f2' },
-    feature: 'ocean',
-  },
-  {
-    id: 'kestrel', name: 'Kestrel', kind: 'crystal', resource: 'Sun Crystal',
-    x: 2950, y: 1560, radius: 88, amount: 50,
-    blurb: 'dune seas that grow Sun Crystal in the light',
-    colours: { deep: '#3a2404', mid: '#8a5a10', light: '#f2c94c', glow: '#ffd94d' },
-    feature: 'dunes',
-  },
-  {
-    id: 'vireo', name: 'Vireo', kind: 'crystal', resource: 'Spore Crystal',
-    x: 720, y: 1720, radius: 92, amount: 50,
-    blurb: 'a jungle world breathing Spore Crystal spores',
-    colours: { deep: '#06280f', mid: '#14632a', light: '#5ed67a', glow: '#7ce89b' },
-    feature: 'jungle',
-  },
-  {
-    id: 'hollowmoon', name: 'Hollowmoon', kind: 'ice', resource: 'Frost Ice',
-    x: 1700, y: 330, radius: 70, amount: 45,
-    blurb: 'a cracked ice moon, rich in Frost Ice',
-    colours: { deep: '#101827', mid: '#3a4a63', light: '#c8d8ee', glow: '#dbe7f7' },
-    feature: 'craters',
-  },
-  {
-    id: 'cinder-ring', name: 'Cinder Ring', kind: 'ore', resource: 'Star Ore',
-    x: 1650, y: 1150, radius: 78, amount: 55,
-    blurb: 'a shattered ring world, rich in Star Ore',
-    colours: { deep: '#1c0f2e', mid: '#4a2a6b', light: '#b388eb', glow: '#c9a6f2' },
-    feature: 'ring',
-  },
-  {
-    id: 'aurora-gate', name: 'Aurora Gate', kind: 'crystal', resource: 'Gate Shard',
-    x: 3050, y: 1050, radius: 64, amount: 40,
-    blurb: 'an ancient gate humming with Gate Shard light',
-    colours: { deep: '#0a1a24', mid: '#0e5a6b', light: '#3ce8c8', glow: '#6ef2d8' },
-    feature: 'gate',
-  },
+/**
+ * One row per site: id, name, kind, resource, x, y, radius, amount, blurb,
+ * then the four surface colours (deep, mid, light, glow) and the surface feature
+ * the renderer draws. kind is the resource the site holds.
+ */
+const SITE_ROWS = [
+  ['emberfall', 'Emberfall', 'ore', 'Magma Ore', 560, 420, 96, 60,
+    'rivers of magma, rich in Magma Ore', '#3d0f02', '#8a2f06', '#ff7a1a', '#ff9a3c', 'caldera'],
+  ['tideglass', 'Tideglass', 'ice', 'Brine Ice', 2680, 520, 104, 60,
+    'a world ocean under glass ice, rich in Brine Ice', '#03182e', '#0b4a6b', '#4fc3e8', '#7fd4f2', 'ocean'],
+  ['kestrel', 'Kestrel', 'crystal', 'Sun Crystal', 2950, 1560, 88, 50,
+    'dune seas that grow Sun Crystal in the light', '#3a2404', '#8a5a10', '#f2c94c', '#ffd94d', 'dunes'],
+  ['vireo', 'Vireo', 'crystal', 'Spore Crystal', 720, 1720, 92, 50,
+    'a jungle world breathing Spore Crystal spores', '#06280f', '#14632a', '#5ed67a', '#7ce89b', 'jungle'],
+  ['hollowmoon', 'Hollowmoon', 'ice', 'Frost Ice', 1700, 330, 70, 45,
+    'a cracked ice moon, rich in Frost Ice', '#101827', '#3a4a63', '#c8d8ee', '#dbe7f7', 'craters'],
+  ['cinder-ring', 'Cinder Ring', 'ore', 'Star Ore', 1650, 1150, 78, 55,
+    'a shattered ring world, rich in Star Ore', '#1c0f2e', '#4a2a6b', '#b388eb', '#c9a6f2', 'ring'],
+  ['aurora-gate', 'Aurora Gate', 'crystal', 'Gate Shard', 3050, 1050, 64, 40,
+    'an ancient gate humming with Gate Shard light', '#0a1a24', '#0e5a6b', '#3ce8c8', '#6ef2d8', 'gate'],
 ];
+
+/** Turn one SITE_ROWS row into the site object the world and renderer use. */
+function siteFromRow(row) {
+  const [id, name, kind, resource, x, y, radius, amount, blurb, deep, mid, light, glow, feature] = row;
+  return {
+    id, name, kind, resource, x, y, radius, amount, blurb,
+    colours: { deep, mid, light, glow },
+    feature,
+  };
+}
+
+export const SITES = SITE_ROWS.map(siteFromRow);
 
 /** Home base: refuel here. */
 export const STATION = { name: 'Lantern Station', x: 1700, y: 1900, radius: 54, refuelRange: 150 };
+
+// ---- presentation ----
+
+/** The star-chart minimap in the HUD's bottom-right corner. */
+export const MINIMAP = { width: 220, height: 142, margin: 16 };
 
 export const PALETTE = {
   space: '#04060f',

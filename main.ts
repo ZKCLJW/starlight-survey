@@ -1,12 +1,9 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Starlight Survey hand-in: the game under game/ is the whole entry — a space
+// exploration game drawn and sounded entirely in code, plain static files a desktop
+// browser loads offline (game/index.html and its ES modules, no library and no
+// network request) — and this program's only job is to stage it and screenshots/
+// into the output directory and write the dossier the judge reads, with the
+// vendored make.fun library.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
@@ -22,40 +19,51 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Starlight Survey hand-in: the game under game/ is the whole entry (a space
-// exploration game drawn and sounded entirely in code); this program's only job is
-// to copy it and screenshots/ to the output directory and write the dossier.
 const ENTRY_NAME = 'starlight-survey';
-void ENTRY_NAME;
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+/** Copy the entry's payload into `outDir`: game/ and, when present, screenshots/. */
+function stageEntry(outDir: string): void {
+  void ENTRY_NAME;
+  mkdirSync(outDir, { recursive: true });
+  cpSync(join(here, 'game'), join(outDir, 'game'), { recursive: true });
+  mkdirSync(join(outDir, 'screenshots'), { recursive: true });
+  if (existsSync(join(here, 'screenshots'))) {
+    cpSync(join(here, 'screenshots'), join(outDir, 'screenshots'), { recursive: true });
+  }
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
 // files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
 // screenshots/ and dossier.json).
-const caps: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-};
-try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
-  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
-  console.error(refusalReport(out, 'game', caps, err));
-  process.exitCode = 1;
+function dossierCaps(): DossierCaps {
+  return {
+    text_max_bytes: 163840,
+    screenshots: { max: 4, max_bytes: 262144 },
+    game_max_files: 993,
+    game_max_bytes: 50331648,
+    game_path_max_bytes: 1000,
+  };
 }
+
+/** Write the dossier for the staged entry, reporting every refusal on failure. */
+function writeDossier(outDir: string, caps: DossierCaps): void {
+  try {
+    writeFileSync(
+      join(outDir, 'dossier.json'),
+      buildDossier(outDir, caps),
+    );
+  } catch (err) {
+    if (!(err instanceof DossierError)) throw err;
+    // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
+    // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
+    console.error(refusalReport(outDir, 'game', caps, err));
+    process.exitCode = 1;
+  }
+}
+
+stageEntry(out);
+writeDossier(out, dossierCaps());
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
 
